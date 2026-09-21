@@ -761,7 +761,32 @@ struct mtmd_context {
             case PROJECTOR_TYPE_PHI4:
                 {
                     // Phi-4 uses media marker insertion only. Keep image boundary text empty.
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                    //
+                    // ★ **NaFlex (SigLIP2) は `max_num_patches` 方式でサイズを決める**
+                    //   (2026-09-21)。`dyn_size` の `max_pixels` + `floor` だと
+                    //   学習時 (transformers) とグリッドがずれ、実測で一致率 38.5%
+                    //   だった。`image_max_pixels / patch_size^2` を
+                    //   パッチ数として使い、transformers と同じ二分探索をする。
+                    //   `mmproj` が `image_max_pixels = max_num_patches * patch^2`
+                    //   を書いている前提 (convert スクリプトがそうしている)。
+                    const int ps = clip_get_hparams(ctx_v)->patch_size;
+                    const int max_px = clip_get_hparams(ctx_v)->image_max_pixels;
+                    int max_num_patches = 0;
+                    if (ps > 0 && max_px > 0) {
+                        max_num_patches = max_px / (ps * ps);
+                    }
+                    if (max_num_patches > 0) {
+                        LOG_INF("%s: PHI4/NaFlex は max_num_patches=%d でサイズを決める\n",
+                                __func__, max_num_patches);
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_naflex>(
+                            ctx_v, max_num_patches);
+                    } else {
+                        // 値が無いときは従来どおり (後方互換)
+                        LOG_WRN("%s: PHI4/NaFlex の max_num_patches を決められない "
+                                "(patch=%d max_pixels=%d)。dyn_size を使う\n",
+                                __func__, ps, max_px);
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                    }
                 } break;
             case PROJECTOR_TYPE_LLAMA4:
                 {

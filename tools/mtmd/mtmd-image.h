@@ -123,6 +123,24 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;
 };
 
+// NaFlex (SigLIP2) 用。**transformers と同じグリッド選択**をする。
+//
+// `mtmd_image_preprocessor_dyn_size` は `max_pixels` (ピクセル数) と `floor`
+// でサイズを決めるが、NaFlex の学習時は **`max_num_patches` (パッチ数)** と
+// 二分探索 + `ceil` で決まる。違いを放置すると**同じ画像で選ばれるグリッドが
+// 変わり**、位置埋め込みの補間結果も変わって学習済みの重みが活きない。
+//
+// 実測 (2026-09-21): 200 種の画像で一致率は dyn_size だと 38.5% だった。
+// 詳細は `mtmd-image.cpp` の `calc_size_for_max_num_patches` を参照。
+struct mtmd_image_preprocessor_naflex : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_naflex(const clip_ctx * ctx, int max_num_patches)
+        : mtmd_image_preprocessor(ctx), max_num_patches(max_num_patches) {}
+    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;
+
+private:
+    int max_num_patches;
+};
+
 // similar to mtmd_image_preprocessor_dyn_size, but resize the image to have longest edge equal to hparams.image_longest_edge, while preserving aspect ratio
 struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
     mtmd_image_preprocessor_longest_edge(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}

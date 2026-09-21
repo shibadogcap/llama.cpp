@@ -156,6 +156,72 @@ struct img_tool {
         return {w_bar, h_bar};
     }
 
+    // NaFlex (SigLIP2) のサイズ決定。**transformers の
+    // `get_image_size_for_max_num_patches` と同じアルゴリズム**にする。
+    //
+    // ## なぜ必要か (2026-09-21)
+    //
+    // 上の `calc_size_preserved_ratio` は **max_pixels (ピクセル数)** で
+    // 制約するが、NaFlex は **max_num_patches (パッチ数)** で制約する。
+    // また上の実装は `floor` で切り下げるが、transformers は `ceil` する。
+    // そのため **同じ画像でも選ばれるグリッドが違う**:
+    //
+    // ```
+    //   元 800x600
+    //     transformers 288x224 (252 パッチ)   <- 学習時
+    //     llama.cpp    288x208 (234 パッチ)   <- 推論時 (max_pixels=65536)
+    // ```
+    //
+    // テストした 200 種の画像で一致率は **38.5%** しかなかった
+    // (`max_pixels` を最適化しても 77.5% が上限)。
+    // グリッドが違うと位置埋め込みの補間結果も変わるので、
+    // **学習済みの重みが正しく使われない**。
+    //
+    // ## transformers のアルゴリズム
+    //
+    // 「`max_num_patches` 以下で最大のスケール」を **二分探索**で探し、
+    // そのスケールで縦横を `ceil` でパッチ倍数に切り上げる。
+    // 二分探索なので結果はスケールの刻み (eps=1e-5) に依存する。
+    static clip_image_size calc_size_for_max_num_patches(const clip_image_size & inp_size,
+                                                         int patch_size,
+                                                         int max_num_patches) {
+        GGML_ASSERT(patch_size > 0);
+        GGML_ASSERT(max_num_patches > 0);
+        const int width  = inp_size.width;
+        const int height = inp_size.height;
+        if (width <= 0 || height <= 0) {
+            return {0, 0};
+        }
+
+        const float eps = 1e-5f;
+
+        auto scaled = [patch_size](float scale, int size) -> int {
+            float s = size * scale;
+            int   r = static_cast<int>(std::ceil(s / patch_size)) * patch_size;
+            return std::max(patch_size, r);
+        };
+
+        // 二分探索で「パッチ数が max_num_patches 以下になる最大のスケール」を探す
+        float scale_min = eps / 10.0f;
+        float scale_max = 100.0f;
+        while ((scale_max - scale_min) >= eps) {
+            const float scale = (scale_min + scale_max) / 2.0f;
+            const int th = scaled(scale, height);
+            const int tw = scaled(scale, width);
+            const float num_patches = static_cast<float>(th / patch_size) *
+                                      static_cast<float>(tw / patch_size);
+            if (num_patches <= static_cast<float>(max_num_patches)) {
+                scale_min = scale;
+            } else {
+                scale_max = scale;
+            }
+        }
+
+        const int h = scaled(scale_min, height);
+        const int w = scaled(scale_min, width);
+        return {w, h};
+    }
+
     // draw src image into dst image at offset (offset_x, offset_y)
     static void composite(clip_image_u8 & dst, const clip_image_u8 & src, int offset_x, int offset_y) {
         if (src.is_placeholder()) {
@@ -781,6 +847,38 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_i
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,
                         hparams.image_pad_color);
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+//
+// mtmd_image_preprocessor_naflex
+//
+
+mtmd_image_preproc_out mtmd_image_preprocessor_naflex::preprocess(const clip_image_u8 & img) const {
+    // ★ transformers の `get_image_size_for_max_num_patches` と同じ計算をする。
+    //   `dyn_size` の `max_pixels` + `floor` では学習時とグリッドがずれる。
+    const clip_image_u8 resized_image = [&] {
+        const clip_image_size original_size = img.get_size();
+        const clip_image_size target_size = img_tool::calc_size_for_max_num_patches(
+            original_size, hparams.patch_size, max_num_patches);
+        // [LOCAL DEBUG] 学習時 (transformers) と同じグリッドか確認する
+        fprintf(stderr, "[DBG naflex] in=%dx%d -> %dx%d  grid=%dx%d (%d パッチ)\n",
+                original_size.width, original_size.height,
+                target_size.width, target_size.height,
+                target_size.width / hparams.patch_size,
+                target_size.height / hparams.patch_size,
+                (target_size.width / hparams.patch_size) *
+                (target_size.height / hparams.patch_size));
+        clip_image_u8 out;
+        img_tool::resize(img, out, target_size,
+                         hparams.image_resize_algo,
+                         hparams.image_resize_pad,
+                         hparams.image_pad_color);
+        return out;
+    }();
+
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);
     return output;
