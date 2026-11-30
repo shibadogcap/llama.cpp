@@ -744,7 +744,7 @@ struct llama_mmap::impl {
         for (const auto & range : lazy_ranges) {
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
-        if (numa) {
+        if (numa || (prefetch == 0 && std::getenv("INKLING_SSD_STREAM") != nullptr && std::atoi(std::getenv("INKLING_SSD_STREAM")) != 0)) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
                         strerror(errno));

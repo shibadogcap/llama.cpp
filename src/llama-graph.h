@@ -1569,7 +1569,9 @@ struct llm_graph_context {
             ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kq_mask_override = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     //
     // pooling

@@ -718,6 +718,51 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_inkling2_situ_push_constants {
+    uint32_t ne0, ne1, ne2, nrows;
+    uint32_t g_s1, g_s2, g_s3;
+    uint32_t u_s1, u_s2, u_s3;
+    float s0, b0, s1, b1, s2, b2, s3, b3;
+};
+static_assert(sizeof(vk_op_inkling2_situ_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
+struct vk_op_inkling2_l2_clip_push_constants {
+    uint32_t ncols, nrows, nchannels, nsamples;
+    uint32_t s01, s02, s03;
+    uint32_t ws1, ws2, ws3;
+    uint32_t fs2, fs3;
+    uint32_t has_w, has_f;
+    float eps, scale, bias;
+};
+static_assert(sizeof(vk_op_inkling2_l2_clip_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
+struct vk_op_inkling2_depth_mix_push_constants {
+    uint32_t n, B, Q, norm_cur;
+    uint32_t stack_s1, stack_s2, cur_s1, query_s1;
+    float eps, scale;
+};
+static_assert(sizeof(vk_op_inkling2_depth_mix_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
+struct vk_op_inkling2_loop_ctrl_down_push_constants {
+    uint32_t n, cur_s1, msg_s1, w_s1, gate_s1;
+    float eps;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_down_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
+struct vk_op_inkling2_loop_ctrl_up_push_constants {
+    uint32_t n, rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_up_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
+struct vk_op_inkling2_short_conv_push_constants {
+    uint32_t past_s1, past_s2, dyn_s1, n_heads;
+    uint32_t state_slot_s, state_ch_s, state_seq_s;
+    uint32_t kw, run_len, C, K, Ts, S;
+    uint32_t has_dyn, has_res;
+    float scale, bias;
+};
+static_assert(sizeof(vk_op_inkling2_short_conv_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

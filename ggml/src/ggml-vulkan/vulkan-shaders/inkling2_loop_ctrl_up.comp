@@ -1,0 +1,71 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 Loop Controller Up projection + gated combine:
+//   g = dot(wg[i], gate[t]), f = dot(wf[i], gate[t])
+//   dst[t, i] = (cur[t, i] - tanh(f) * cur[t, i]) + tanh(g) * msg[t, i]
+// One thread per output channel i (256 threads/workgroup), caching gate[t, 0..rank-1] in shared memory!
+
+layout (binding = 0) readonly  buffer CurBuf  { float data_cur[]; };
+layout (binding = 1) readonly  buffer MsgBuf  { float data_msg[]; };
+layout (binding = 2) readonly  buffer GateBuf { float data_gate[]; };
+layout (binding = 3) readonly  buffer WgBuf   { float data_wg[]; };
+layout (binding = 4) readonly  buffer WfBuf   { float data_wf[]; };
+layout (binding = 5) writeonly buffer DstBuf  { float data_dst[]; };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t n;
+    uint32_t rank;
+    uint32_t cur_s1;
+    uint32_t msg_s1;
+    uint32_t gate_s1;
+    uint32_t wg_s1;
+    uint32_t wf_s1;
+    uint32_t dst_s1;
+} p;
+
+shared float s_gate[256];
+
+void main() {
+    const uint32_t tid = gl_LocalInvocationID.x;
+    const uint32_t i   = gl_WorkGroupID.x * 256u + tid;
+    const uint32_t t   = gl_WorkGroupID.y;
+    const uint32_t g_off = t * p.gate_s1;
+
+    const bool use_shared = (p.rank <= 256u);
+    if (use_shared && tid < p.rank) {
+        s_gate[tid] = data_gate[g_off + tid];
+    }
+    barrier();
+
+    if (i >= p.n) {
+        return;
+    }
+
+    const uint32_t wg_off = i * p.wg_s1;
+    const uint32_t wf_off = i * p.wf_s1;
+
+    float g = 0.0;
+    float f = 0.0;
+    if (use_shared) {
+        for (uint32_t k = 0u; k < p.rank; ++k) {
+            const float x = s_gate[k];
+            g = fma(data_wg[wg_off + k], x, g);
+            f = fma(data_wf[wf_off + k], x, f);
+        }
+    } else {
+        for (uint32_t k = 0u; k < p.rank; ++k) {
+            const float x = data_gate[g_off + k];
+            g = fma(data_wg[wg_off + k], x, g);
+            f = fma(data_wf[wf_off + k], x, f);
+        }
+    }
+
+    const float c = data_cur[t * p.cur_s1 + i];
+    const float m = data_msg[t * p.msg_s1 + i];
+    const float a = c - tanh(f) * c;
+    data_dst[t * p.dst_s1 + i] = a + tanh(g) * m;
+}

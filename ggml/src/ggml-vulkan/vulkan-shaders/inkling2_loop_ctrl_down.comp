@@ -1,0 +1,74 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 Loop Controller Down projection:
+//   gate[t, r] = rms_norm(cur[t]) . wd[r, 0:n] + rms_norm(msg[t]) . wd[r, n:2n]
+// One workgroup (256 threads) per (rank row r, token t).
+
+layout (binding = 0) readonly  buffer CurBuf  { float data_cur[]; };
+layout (binding = 1) readonly  buffer MsgBuf  { float data_msg[]; };
+layout (binding = 2) readonly  buffer WdBuf   { float data_wd[]; };
+layout (binding = 3) writeonly buffer GateBuf { float data_gate[]; };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t n;
+    uint32_t cur_s1;
+    uint32_t msg_s1;
+    uint32_t w_s1;
+    uint32_t gate_s1;
+    float eps;
+} p;
+
+shared float s_ssx[256];
+shared float s_ssy[256];
+shared float s_ddx[256];
+shared float s_ddy[256];
+
+void main() {
+    const uint32_t r   = gl_WorkGroupID.x;
+    const uint32_t t   = gl_WorkGroupID.y;
+    const uint32_t tid = gl_LocalInvocationID.x;
+
+    const uint32_t c_off = t * p.cur_s1;
+    const uint32_t m_off = t * p.msg_s1;
+    const uint32_t w_off = r * p.w_s1;
+
+    float ssx = 0.0;
+    float ssy = 0.0;
+    float ddx = 0.0;
+    float ddy = 0.0;
+
+    for (uint32_t i = tid; i < p.n; i += 256u) {
+        const float c = data_cur[c_off + i];
+        const float m = data_msg[m_off + i];
+        ssx += c * c;
+        ssy += m * m;
+        ddx += data_wd[w_off + i] * c;
+        ddy += data_wd[w_off + p.n + i] * m;
+    }
+
+    s_ssx[tid] = ssx;
+    s_ssy[tid] = ssy;
+    s_ddx[tid] = ddx;
+    s_ddy[tid] = ddy;
+    barrier();
+
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_ssx[tid] += s_ssx[tid + stride];
+            s_ssy[tid] += s_ssy[tid + stride];
+            s_ddx[tid] += s_ddx[tid + stride];
+            s_ddy[tid] += s_ddy[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        data_gate[t * p.gate_s1 + r] =
+            inversesqrt(s_ssx[0] / float(p.n) + p.eps) * s_ddx[0] +
+            inversesqrt(s_ssy[0] / float(p.n) + p.eps) * s_ddy[0];
+    }
+}

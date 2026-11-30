@@ -1,0 +1,111 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 Depth Mix (Block Attention Residuals):
+//   [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> CONT -> MUL_MAT
+// One workgroup (256 threads) per (q, t). Supports B in [1, 16].
+
+layout (binding = 0) readonly  buffer StackBuf { float data_stack[]; };
+layout (binding = 1) readonly  buffer CurBuf   { float data_cur[]; };
+layout (binding = 2) readonly  buffer QueryBuf { float data_query[]; };
+layout (binding = 3) writeonly buffer DstBuf   { float data_dst[]; };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t n;
+    uint32_t B;
+    uint32_t Q;
+    uint32_t norm_cur;
+    uint32_t stack_s1;
+    uint32_t stack_s2;
+    uint32_t cur_s1;
+    uint32_t query_s1;
+    float eps;
+    float scale;
+} p;
+
+shared float s_red[256];
+shared float s_dots[18]; // [0..B-1]: stack dots, 16: cur dot, 17: cur sum-of-squares
+shared float s_w[17];    // [0..B-1]: stack softmax weights, 16: cur weight * sc
+
+void reduce_slot(uint32_t tid, float val, uint32_t dst_slot) {
+    s_red[tid] = val;
+    barrier();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        s_dots[dst_slot] = s_red[0];
+    }
+    barrier();
+}
+
+void main() {
+    const uint32_t q   = gl_WorkGroupID.x;
+    const uint32_t t   = gl_WorkGroupID.y;
+    const uint32_t tid = gl_LocalInvocationID.x;
+
+    const uint32_t q_off  = q * p.query_s1;
+    const uint32_t st_off = t * p.stack_s2;
+    const uint32_t xc_off = t * p.cur_s1;
+
+    float acc[16];
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        acc[r] = 0.0;
+    }
+    float acc_cur = 0.0;
+    float acc_ss  = 0.0;
+
+    for (uint32_t i = tid; i < p.n; i += 256u) {
+        const float qi = data_query[q_off + i];
+        for (uint32_t r = 0u; r < p.B; ++r) {
+            acc[r] += data_stack[st_off + r * p.stack_s1 + i] * qi;
+        }
+        const float xi = data_cur[xc_off + i];
+        acc_cur += xi * qi;
+        acc_ss  += xi * xi;
+    }
+
+    for (uint32_t r = 0u; r < p.B; ++r) {
+        reduce_slot(tid, acc[r], r);
+    }
+    reduce_slot(tid, acc_cur, 16u);
+    reduce_slot(tid, acc_ss,  17u);
+
+    if (tid == 0u) {
+        const float sc    = (p.norm_cur != 0u) ? inversesqrt(s_dots[17] / float(p.n) + p.eps) : 1.0;
+        const float d_cur = p.scale * (sc * s_dots[16]);
+        float mx = d_cur;
+        float vals[16];
+        for (uint32_t r = 0u; r < p.B; ++r) {
+            vals[r] = p.scale * s_dots[r];
+            mx = max(mx, vals[r]);
+        }
+        const float p_cur = exp(d_cur - mx);
+        float denom = p_cur;
+        for (uint32_t r = 0u; r < p.B; ++r) {
+            vals[r] = exp(vals[r] - mx);
+            denom += vals[r];
+        }
+        const float inv = 1.0 / denom;
+        for (uint32_t r = 0u; r < p.B; ++r) {
+            s_w[r] = vals[r] * inv;
+        }
+        s_w[16] = p_cur * inv * sc;
+    }
+    barrier();
+
+    const float wc = s_w[16];
+    for (uint32_t i = tid; i < p.n; i += 256u) {
+        float o = wc * data_cur[xc_off + i];
+        for (uint32_t r = 0u; r < p.B; ++r) {
+            o = fma(s_w[r], data_stack[st_off + r * p.stack_s1 + i], o);
+        }
+        data_dst[(t * p.n + i) * p.Q + q] = o;
+    }
+}

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,8 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+    bool    no_reopen;        // if true (LLAMA_REASONING_NO_REOPEN=1), ban reopening thinking after forced close
+    bool    forced_closed;    // true once FORCING completed
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -144,11 +147,15 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
+                ctx->forced_closed = true;
                 COM_TRC("%s", "forced sequence complete, done\n");
             }
             break;
         }
         case REASONING_BUDGET_DONE:
+            if (ctx->no_reopen && ctx->forced_closed) {
+                break;
+            }
             // Re-arm on a new start tag: some models emit multiple <think> blocks
             // per response, and each should get a fresh budget window.
             if (ctx->start_matcher.advance(token) >= 0) {
@@ -170,6 +177,22 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state == REASONING_BUDGET_DONE && ctx->no_reopen && ctx->forced_closed) {
+        // Ban single-token reasoning start tags (e.g. Inkling <|content_thinking|>) after forced close
+        for (const auto & seq : ctx->start_matcher.seqs) {
+            if (seq.size() == 1) {
+                const llama_token banned = seq[0];
+                for (size_t i = 0; i < cur_p->size; i++) {
+                    if (cur_p->data[i].id == banned) {
+                        cur_p->data[i].logit = -INFINITY;
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -198,6 +221,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->forced_closed = false;
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
@@ -247,6 +271,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    const char * env_nr = std::getenv("LLAMA_REASONING_NO_REOPEN");
+    const bool no_reopen = env_nr && env_nr[0] != '\0' && env_nr[0] != '0';
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
@@ -259,6 +286,8 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
+            /* .no_reopen     = */ no_reopen,
+            /* .forced_closed = */ false,
         }
     );
 }

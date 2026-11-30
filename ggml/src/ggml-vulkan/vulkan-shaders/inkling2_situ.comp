@@ -1,0 +1,59 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 SiTU activation on gate & up halves of MoE gate_up output:
+//   act = s1 * tanh(s0 * g + b0) + b1
+//   sig = 1 / (1 + exp(-g))
+//   lin = s3 * tanh(s2 * u + b2) + b3
+//   dst = (act * sig) * lin
+
+layout (binding = 0) readonly  buffer GateBuf { float data_g[]; };
+layout (binding = 1) readonly  buffer UpBuf   { float data_u[]; };
+layout (binding = 2) writeonly buffer DstBuf  { float data_d[]; };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t nrows;
+    uint32_t g_s1;
+    uint32_t g_s2;
+    uint32_t g_s3;
+    uint32_t u_s1;
+    uint32_t u_s2;
+    uint32_t u_s3;
+    float s0;
+    float b0;
+    float s1;
+    float b1;
+    float s2;
+    float b2;
+    float s3;
+    float b3;
+} p;
+
+void main() {
+    const uint32_t i0 = gl_GlobalInvocationID.x;
+    if (i0 >= p.ne0) {
+        return;
+    }
+
+    const uint32_t ne12 = p.ne1 * p.ne2;
+    for (uint32_t row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+        const uint32_t i1 = row % p.ne1;
+        const uint32_t i2 = (row / p.ne1) % p.ne2;
+        const uint32_t i3 = row / ne12;
+
+        const float g = data_g[i3 * p.g_s3 + i2 * p.g_s2 + i1 * p.g_s1 + i0];
+        const float u = data_u[i3 * p.u_s3 + i2 * p.u_s2 + i1 * p.u_s1 + i0];
+
+        const float act = p.s1 * tanh(p.s0 * g + p.b0) + p.b1;
+        const float sig = 1.0 / (1.0 + exp(-g));
+        const float lin = p.s3 * tanh(p.s2 * u + p.b2) + p.b3;
+
+        data_d[row * p.ne0 + i0] = (act * sig) * lin;
+    }
+}

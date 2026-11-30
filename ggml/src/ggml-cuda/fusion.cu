@@ -1881,9 +1881,18 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
+    const bool state_in_place = (kw == 1) && (Ts <= 8) && (cell->data == past->data) &&
+        (ch_s == (int64_t)(past->nb[1]/sizeof(float))) &&
+        (S == 1 || seq_s == (int64_t)(past->nb[2]/sizeof(float)));
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
-            if (src && ggml_cuda_tensors_overlap(t, src)) {
+            if (!src) {
+                continue;
+            }
+            if (t == cell && src == past && state_in_place) {
+                continue;
+            }
+            if (ggml_cuda_tensors_overlap(t, src)) {
                 return 0;
             }
         }

@@ -1,0 +1,74 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 L2-clip:
+//   [MUL by per-column w] -> L2_NORM(eps) -> SCALE(scale, bias) [-> MUL by per-channel/sample f]
+// One workgroup (64 threads = 1 AMD wavefront / 2 NVIDIA warps) per (row, channel, sample).
+
+layout (binding = 0) readonly  buffer XBuf   { float data_x[]; };
+layout (binding = 1) readonly  buffer WBuf   { float data_w[]; };
+layout (binding = 2) readonly  buffer FBuf   { float data_f[]; };
+layout (binding = 3) writeonly buffer DstBuf { float data_d[]; };
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t ncols;
+    uint32_t nrows;
+    uint32_t nchannels;
+    uint32_t nsamples;
+    uint32_t s01;
+    uint32_t s02;
+    uint32_t s03;
+    uint32_t ws1;
+    uint32_t ws2;
+    uint32_t ws3;
+    uint32_t fs2;
+    uint32_t fs3;
+    uint32_t has_w;
+    uint32_t has_f;
+    float eps;
+    float scale;
+    float bias;
+} p;
+
+shared float s_sum[64];
+
+void main() {
+    const uint32_t row = gl_WorkGroupID.x;
+    const uint32_t tid = gl_LocalInvocationID.x;
+
+    for (uint32_t sample_idx = gl_WorkGroupID.z; sample_idx < p.nsamples; sample_idx += gl_NumWorkGroups.z) {
+        for (uint32_t ch = gl_WorkGroupID.y; ch < p.nchannels; ch += gl_NumWorkGroups.y) {
+            const uint32_t x_off = sample_idx * p.s03 + ch * p.s02 + row * p.s01;
+            const uint32_t w_off = sample_idx * p.ws3 + ch * p.ws2 + row * p.ws1;
+            const uint32_t d_off = ((sample_idx * p.nchannels + ch) * p.nrows + row) * p.ncols;
+
+            float tmp = 0.0;
+            for (uint32_t col = tid; col < p.ncols; col += 64u) {
+                const float xi = (p.has_w != 0u) ? (data_x[x_off + col] * data_w[w_off + col]) : data_x[x_off + col];
+                tmp += xi * xi;
+            }
+
+            s_sum[tid] = tmp;
+            barrier();
+            for (uint32_t stride = 32u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) {
+                    s_sum[tid] += s_sum[tid + stride];
+                }
+                barrier();
+            }
+
+            const float l2 = inversesqrt(max(s_sum[0], p.eps * p.eps));
+            const float fc = (p.has_f != 0u) ? data_f[sample_idx * p.fs3 + ch * p.fs2] : 1.0;
+
+            for (uint32_t col = tid; col < p.ncols; col += 64u) {
+                const float xi = (p.has_w != 0u) ? (data_x[x_off + col] * data_w[w_off + col]) : data_x[x_off + col];
+                const float yi = p.scale * (l2 * xi) + p.bias;
+                data_d[d_off + col] = (p.has_f != 0u) ? (yi * fc) : yi;
+            }
+            barrier();
+        }
+    }
+}

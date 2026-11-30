@@ -4,9 +4,19 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <cstdlib>
+
 //
 // llama_memory_hybrid_iswa
 //
+
+static bool inkling_qsa_env_enabled(const llama_model & model) {
+    if (model.arch != LLM_ARCH_INKLING2_LOOP) {
+        return false;
+    }
+    const char * p = std::getenv("INKLING_QSA_INDEXER_PATH");
+    return p != nullptr && p[0] != '\0';
+}
 
 llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         const llama_model & model,
@@ -31,6 +41,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr) :
     hparams(model.hparams),
+    hparams_idx(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
         no_alloc,
@@ -63,7 +74,21 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
-    )) {}
+    )),
+    mem_idx(!inkling_qsa_env_enabled(model) ? nullptr : [&] {
+        // Inkling QSA v3 indexer key cache: 1 head x 128 F16, Global 8 layers only, no V cache (MLA trick), NoPE
+        std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
+        hparams_idx.n_embd_head_k_full = 128;
+        hparams_idx.rope_type = LLAMA_ROPE_TYPE_NONE;
+        hparams_idx.n_embd_head_k_mla_impl = 128;
+        hparams_idx.n_embd_head_v_mla_impl = 128;
+
+        LLAMA_LOG_INFO("%s: creating Inkling QSA indexer key cache (Global layers only, d=128 F16), size = %u cells\n", __func__, kv_size);
+        return new llama_kv_cache(
+            model, no_alloc, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, false, offload, unified,
+            kv_size, n_seq_max, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, [&](int32_t il) { return !hparams.is_swa(il); }, nullptr, nullptr, "qsa_");
+    }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -145,6 +170,9 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
 void llama_memory_hybrid_iswa::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);
+    if (mem_idx) {
+        mem_idx->clear(data);
+    }
 }
 
 bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -153,27 +181,42 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
+    if (mem_idx) {
+        mem_idx->seq_rm(seq_id, p0, p1);
+    }
     return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (mem_idx) {
+        mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
+    if (mem_idx) {
+        mem_idx->seq_keep(seq_id);
+    }
 }
 
 void llama_memory_hybrid_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
+    if (mem_idx) {
+        mem_idx->seq_add(seq_id, p0, p1, shift);
+    }
 }
 
 void llama_memory_hybrid_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
+    if (mem_idx) {
+        mem_idx->seq_div(seq_id, p0, p1, d);
+    }
 }
 
 llama_pos llama_memory_hybrid_iswa::seq_pos_min(llama_seq_id seq_id) const {
@@ -190,6 +233,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
     std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown();
     for (const auto & buft_size : mem_recr->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
+    }
+    if (mem_idx) {
+        for (const auto & buft_size : mem_idx->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
     }
     return mb;
 }
@@ -212,6 +260,10 @@ llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
     return mem_recr.get();
 }
 
+llama_kv_cache * llama_memory_hybrid_iswa::get_mem_idx() const {
+    return mem_idx.get();
+}
+
 //
 // llama_memory_hybrid_iswa_context
 //
@@ -221,6 +273,7 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_
 llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem) :
     ctx_attn(mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
+    ctx_idx(mem->get_mem_idx() ? mem->get_mem_idx()->init_full() : nullptr),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 
@@ -230,6 +283,7 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
                             bool   optimize) :
     ctx_attn(mem->get_mem_attn()->init_update(lctx, optimize)),
     ctx_recr(mem->get_mem_recr()->init_update(lctx, optimize)),
+    ctx_idx(mem->get_mem_idx() ? mem->get_mem_idx()->init_update(lctx, optimize) : nullptr),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 
@@ -239,9 +293,10 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
                     slot_info_vec_t   sinfos_swa,
           std::vector<llama_ubatch>   ubatches) :
     ubatches(std::move(ubatches)),
-    // note: here we copy the ubatches. not sure if this is ideal
-    ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches)),
+    // mirror sinfos_base into mem_idx so indexer cell j always equals base attention cell j
+    ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), sinfos_base, std::move(sinfos_swa), this->ubatches)),
     ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), this->ubatches)),
+    ctx_idx(mem->get_mem_idx() ? new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_base), this->ubatches) : nullptr),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 
@@ -250,6 +305,9 @@ bool llama_memory_hybrid_iswa_context::next() {
 
     ctx_attn->next();
     ctx_recr->next();
+    if (ctx_idx) {
+        ctx_idx->next();
+    }
 
     if (++i_next >= ubatches.size()) {
         return false;
@@ -265,6 +323,9 @@ bool llama_memory_hybrid_iswa_context::apply() {
 
     res = res & ctx_attn->apply();
     res = res & ctx_recr->apply();
+    if (ctx_idx) {
+        res = res & ctx_idx->apply();
+    }
 
     return res;
 }
@@ -284,4 +345,8 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+const llama_kv_cache_context * llama_memory_hybrid_iswa_context::get_idx() const {
+    return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
 }

@@ -9,15 +9,210 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  include <unistd.h>
+#endif
+
 namespace {
+
+// Cross-platform NVMe / SSD asynchronous page-prefetch & RSS-cap eviction helper for 8-16 GB devices
+// (Windows PrefetchVirtualMemory / OfferVirtualMemory; Linux/macOS/Android/iOS posix_madvise / MADV_DONTNEED).
+struct ssd_stream_engine {
+    struct range {
+        const uint8_t * ptr;
+        size_t          len;
+        bool            evict; // false = prefetch (WILLNEED), true = release OS page cache (DONTNEED)
+    };
+
+    bool   enabled        = false;
+    bool   evict_dontneed = false;
+    int    prefetch_k     = 4;
+    size_t page_size      = 4096;
+
+    std::atomic<size_t> n_prefetches{0};
+    std::atomic<size_t> bytes_prefetched{0};
+    std::atomic<size_t> bytes_released{0};
+
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<range>       queue;
+    bool                    stop = false;
+    std::vector<std::thread> workers;
+
+    void init_from_env() {
+        const char * env_ssd = std::getenv("INKLING_SSD_STREAM");
+        enabled = (env_ssd != nullptr && std::atoi(env_ssd) != 0);
+        if (!enabled) {
+            return;
+        }
+        const char * env_ev = std::getenv("INKLING_SSD_EVICT_DONTNEED");
+        evict_dontneed = (env_ev == nullptr || std::atoi(env_ev) != 0); // ON by default when SSD_STREAM=1 (protects 8GB RAM!)
+        if (const char * env_pk = std::getenv("INKLING_SSD_PREFETCH_K")) {
+            prefetch_k = std::max(0, std::min(16, std::atoi(env_pk)));
+        }
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        page_size = si.dwPageSize > 0 ? (size_t) si.dwPageSize : 4096;
+#else
+        long ps = sysconf(_SC_PAGESIZE);
+        page_size = ps > 0 ? (size_t) ps : 4096;
+#endif
+        int n_threads = 4;
+        if (const char * env_th = std::getenv("INKLING_SSD_THREADS")) {
+            n_threads = std::max(1, std::min(8, std::atoi(env_th)));
+        }
+        workers.reserve(n_threads);
+        for (int t = 0; t < n_threads; ++t) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: INKLING_SSD_STREAM=1 enabled (threads=%d, prefetch_k=%d, evict_dontneed=%d, page=%zu)\n",
+                n_threads, prefetch_k, evict_dontneed ? 1 : 0, page_size);
+    }
+
+    ~ssd_stream_engine() {
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto & th : workers) {
+                if (th.joinable()) th.join();
+            }
+        }
+    }
+
+    // Immediate batched OS parallel prefetch for current layer's misses (QD = ranges.size())
+    void prefetch_batch_now(const std::vector<std::pair<const uint8_t *, size_t>> & ranges) {
+        if (!enabled || ranges.empty()) {
+            return;
+        }
+        size_t total_b = 0;
+#ifdef _WIN32
+        using pfn_prefetch_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+        static const pfn_prefetch_t pPrefetch = (pfn_prefetch_t) (void *) GetProcAddress(
+                GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+        if (pPrefetch) {
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+            entries.reserve(ranges.size());
+            for (const auto & r : ranges) {
+                if (!r.first || r.second == 0) continue;
+                entries.push_back({ const_cast<uint8_t *>(r.first), r.second });
+                total_b += r.second;
+            }
+            if (!entries.empty()) {
+                pPrefetch(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0);
+            }
+        }
+#else
+        for (const auto & r : ranges) {
+            if (!r.first || r.second == 0) continue;
+            uintptr_t p0 = (uintptr_t) r.first & ~(page_size - 1);
+            uintptr_t p1 = ((uintptr_t) r.first + r.second + page_size - 1) & ~(page_size - 1);
+            if (p1 > p0) {
+                posix_madvise((void *) p0, p1 - p0, POSIX_MADV_WILLNEED);
+                total_b += (p1 - p0);
+            }
+        }
+#endif
+        n_prefetches.fetch_add(ranges.size(), std::memory_order_relaxed);
+        bytes_prefetched.fetch_add(total_b, std::memory_order_relaxed);
+    }
+
+    void enqueue_async(const uint8_t * ptr, size_t len, bool evict) {
+        if (!enabled || !ptr || len == 0) {
+            return;
+        }
+        if (evict && !evict_dontneed) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (queue.size() > 256) {
+                // Keep queue bounded under bursty prefill
+                queue.pop_front();
+            }
+            queue.push_back({ ptr, len, evict });
+        }
+        cv.notify_one();
+    }
+
+    void worker_loop() {
+        for (;;) {
+            range task;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this]() { return stop || !queue.empty(); });
+                if (stop && queue.empty()) {
+                    return;
+                }
+                task = queue.front();
+                queue.pop_front();
+            }
+            if (!task.evict) {
+                // Async next-layer prefetch + page touch to force NVMe parallel read-ahead
+#ifdef _WIN32
+                using pfn_prefetch_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+                static const pfn_prefetch_t pPrefetch = (pfn_prefetch_t) (void *) GetProcAddress(
+                        GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+                if (pPrefetch) {
+                    WIN32_MEMORY_RANGE_ENTRY e = { const_cast<uint8_t *>(task.ptr), task.len };
+                    pPrefetch(GetCurrentProcess(), 1, &e, 0);
+                    bytes_prefetched.fetch_add(task.len, std::memory_order_relaxed);
+                }
+#else
+                uintptr_t p0 = (uintptr_t) task.ptr & ~(page_size - 1);
+                uintptr_t p1 = ((uintptr_t) task.ptr + task.len + page_size - 1) & ~(page_size - 1);
+                if (p1 > p0) {
+                    posix_madvise((void *) p0, p1 - p0, POSIX_MADV_WILLNEED);
+                    // Touch one byte per 64KB chunk to trigger actual parallel page-in on worker thread
+                    volatile uint8_t sink = 0;
+                    for (size_t off = 0; off < task.len; off += 65536) {
+                        sink ^= task.ptr[off];
+                    }
+                    (void) sink;
+                    bytes_prefetched.fetch_add(p1 - p0, std::memory_order_relaxed);
+                }
+#endif
+                n_prefetches.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                // Evict strictly interior aligned pages only (NEVER touch boundary pages shared with neighbors!)
+                uintptr_t p0 = ((uintptr_t) task.ptr + page_size - 1) & ~(page_size - 1);
+                uintptr_t p1 = ((uintptr_t) task.ptr + task.len) & ~(page_size - 1);
+                if (p1 > p0) {
+#ifdef _WIN32
+                    // Reclaimable low-priority offer on Windows (safe for file-backed mmap)
+                    VirtualUnlock((void *) p0, p1 - p0);
+#else
+                    madvise((void *) p0, p1 - p0, MADV_DONTNEED);
+#endif
+                    bytes_released.fetch_add(p1 - p0, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+};
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -181,15 +376,21 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    struct evicted_key {
+        int32_t layer;
+        int32_t expert;
+    };
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, std::vector<evicted_key> * evicted = nullptr) {
         fills.clear();
         cpu.clear();
+        if (evicted) evicted->clear();
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -273,7 +474,12 @@ struct moe_cache_lru {
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                const int32_t ev_il = key_layer(key_of[s]);
+                const int32_t ev_e  = key_expert(key_of[s]);
+                slot_map[ev_il][ev_e] = empty;
+                if (evicted) {
+                    evicted->push_back({ ev_il, ev_e });
+                }
             } else {
                 n_filled++;
             }
@@ -378,7 +584,10 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
-    static constexpr int64_t max_batch = 32;
+    int64_t max_batch = 32; // configurable via INKLING_MOE_CACHE_MAX_BATCH (e.g. 64 for fast GPU-cached prefill!)
+    ssd_stream_engine ssd;
+    std::vector<moe_cache_lru::evicted_key> evicted;
+    std::vector<std::pair<const uint8_t *, size_t>> prefetch_buf;
 
     int32_t n_expert_used;
 
@@ -389,8 +598,11 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
+    std::vector<int32_t> phys_of; // virtual layer il -> canonical physical layer sharing the same host expert tensors (-1 if uncached)
+    std::vector<ggml_tensor *> virt_slot_map;     // per virtual layer so ggml_backend_sched invokes copy() on every loop pass
+    std::vector<ggml_tensor *> virt_slot_map_cpu;
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
-    std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
+    std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> canonical physical layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
@@ -412,7 +624,18 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), phys_of(model.layers.size(), -1),
+            virt_slot_map(model.layers.size(), nullptr), virt_slot_map_cpu(model.layers.size(), nullptr),
+            cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        if (const char * env_mb = std::getenv("INKLING_MOE_CACHE_MAX_BATCH")) {
+            const int64_t mb = std::atoll(env_mb);
+            if (mb >= 1 && mb <= 256) {
+                max_batch = mb;
+                LLAMA_LOG_INFO("llama_moe_cache: INKLING_MOE_CACHE_MAX_BATCH=%lld\n", (long long) max_batch);
+            }
+        }
+        ssd.init_from_env();
+
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -432,10 +655,17 @@ struct llama_moe_cache::impl {
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        // deduplicate looped/weight-shared layers (e.g. inkling2_loop) by physical expert tensor pointer so passes share cache slots
+        std::unordered_map<const ggml_tensor *, int32_t> first_phys;
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                continue;
+            }
+            const auto it_seen = first_phys.find(experts[0]);
+            if (it_seen != first_phys.end()) {
+                phys_of[il] = it_seen->second;
                 continue;
             }
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
@@ -468,6 +698,8 @@ struct llama_moe_cache::impl {
                 it->ref = experts;
                 it->scale_rows = scale_rows;
             }
+            first_phys[experts[0]] = (int32_t) il;
+            phys_of[il] = (int32_t) il;
             it->layers.push_back(il);
             it->n_scalar += n_scalar;
             for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -561,6 +793,12 @@ struct llama_moe_cache::impl {
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
+        // extra host slot_map alias tensors for weight-shared virtual layers (looped models)
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (phys_of[il] >= 0 && phys_of[il] != (int32_t) il) {
+                n_tensors_host += (n_zero > 0 ? 2 : 1);
+            }
+        }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
@@ -647,11 +885,13 @@ struct llama_moe_cache::impl {
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
+                virt_slot_map[il] = l.slot_map;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
                 if (n_zero > 0) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
+                    virt_slot_map_cpu[il] = l.slot_map_cpu;
                     buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
@@ -659,6 +899,23 @@ struct llama_moe_cache::impl {
                 }
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+        }
+        // allocate distinct host slot_map alias tensors for weight-shared virtual layers so each loop pass triggers copy()
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const int32_t phys = phys_of[il];
+            if (phys >= 0 && phys != (int32_t) il && layers[phys].ig >= 0) {
+                const int64_t n_exp = layers[phys].slot_map->ne[1];
+                virt_slot_map[il] = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, n_exp);
+                ggml_format_name(virt_slot_map[il], "moe_cache.slot_map-%zu", il);
+                layer_of[virt_slot_map[il]] = { phys, false };
+                buf_host_size += GGML_PAD(ggml_nbytes(virt_slot_map[il]), alignment_host);
+                if (n_zero > 0) {
+                    virt_slot_map_cpu[il] = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, n_exp);
+                    ggml_format_name(virt_slot_map_cpu[il], "moe_cache.slot_map_cpu-%zu", il);
+                    layer_of[virt_slot_map_cpu[il]] = { phys, true };
+                    buf_host_size += GGML_PAD(ggml_nbytes(virt_slot_map_cpu[il]), alignment_host);
+                }
+            }
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
@@ -729,9 +986,10 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // the device that caches layer il
+    // the device that caches layer il (canonical physical layer for weight-shared looped layers)
     ggml_backend_t backend(int32_t il) const {
-        return devices[groups[layers[il].ig].id].backend;
+        const int32_t phys = phys_of[il];
+        return devices[groups[layers[phys].ig].id].backend;
     }
 
     // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
@@ -782,23 +1040,31 @@ struct llama_moe_cache::impl {
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        if (il < 0 || il >= (int32_t) layers.size()) {
             return nullptr;
         }
-        const layer & l = layers[il];
+        const int32_t phys = phys_of[il];
+        if (phys < 0 || layers[phys].ig < 0) {
+            return nullptr;
+        }
+        const layer & l = layers[phys];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }
-        GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
-        return cpu_part ? l.slot_map_cpu : l.slot_map;
+        GGML_ASSERT(!cpu_part || virt_slot_map_cpu[il] != nullptr);
+        return cpu_part ? virt_slot_map_cpu[il] : virt_slot_map[il];
     }
 
     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
     // nullptr if no misses of layer il are computed on the CPU for ubatches of n_tokens tokens
     ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].cpu_map == nullptr) {
+        if (il < 0 || il >= (int32_t) layers.size()) {
+            return nullptr;
+        }
+        const int32_t phys = phys_of[il];
+        if (phys < 0 || layers[phys].cpu_map == nullptr) {
             return nullptr;
         }
         // the scheduler would run the CPU part on a device that offloads such batches from host weights
@@ -814,7 +1080,7 @@ struct llama_moe_cache::impl {
                 return nullptr;
             }
         }
-        return layers[il].cpu_map;
+        return layers[phys].cpu_map;
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
@@ -918,7 +1184,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, ssd.enabled ? &evicted : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -931,6 +1197,24 @@ struct llama_moe_cache::impl {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
             }
+        }
+
+        // Batched parallel OS NVMe prefetch of ALL missing experts in this layer BEFORE upload loop (QD = fills * tensors)!
+        if (ssd.enabled && !fills.empty()) {
+            prefetch_buf.clear();
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = w->nb[2];
+                for (size_t i = 0; i < fills.size();) {
+                    size_t n = 1;
+                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    prefetch_buf.emplace_back((const uint8_t *) w->data + fills[i].expert*expert_size, n*expert_size);
+                    i += n;
+                }
+            }
+            ssd.prefetch_batch_now(prefetch_buf);
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
@@ -955,6 +1239,61 @@ struct llama_moe_cache::impl {
                     }
                 }
                 i += n;
+            }
+        }
+
+        // Async background: (1) release evicted experts' OS page-cache pages (caps host RSS on 8GB laptops!),
+        //                   (2) 1-layer-ahead prefetch of next physical layer's top-CRF uncached experts while GPU runs current layer!
+        if (ssd.enabled) {
+            for (const auto & ev : evicted) {
+                if (ev.layer >= 0 && ev.layer < (int32_t) layers.size()) {
+                    const layer & el = layers[ev.layer];
+                    for (const ggml_tensor * ew : el.experts) {
+                        ssd.enqueue_async((const uint8_t *) ew->data + ev.expert*ew->nb[2], ew->nb[2], true);
+                    }
+                }
+            }
+            if (ssd.prefetch_k > 0) {
+                // Find next cached physical layer (wrap around at end of model for next token!)
+                int32_t next_il = -1;
+                for (int32_t step = 1; step <= (int32_t) layers.size(); ++step) {
+                    const int32_t cand = (il + step) % (int32_t) layers.size();
+                    if (layers[cand].ig >= 0 && !layers[cand].experts.empty()) {
+                        next_il = cand;
+                        break;
+                    }
+                }
+                if (next_il >= 0) {
+                    const layer & nl = layers[next_il];
+                    const group & ng = groups[nl.ig];
+                    const int32_t * nslots = ng.lru.slot_map[next_il];
+                    if (nslots != nullptr) {
+                        // Pick top-prefetch_k uncached experts with highest recent CRF in next physical layer
+                        std::array<std::pair<float, int32_t>, 16> top_cands;
+                        int n_top = 0;
+                        const int k_lim = std::min(ssd.prefetch_k, 16);
+                        for (int32_t e = 0; e < ng.lru.n_expert; ++e) {
+                            if (nslots[e] < ng.n_slots) continue; // already in GPU cache
+                            const float sc = ng.lru.crf[ng.lru.make_key(next_il, e)];
+                            if (sc <= 0.0f) continue;
+                            if (n_top < k_lim) {
+                                top_cands[n_top++] = { sc, e };
+                            } else {
+                                int min_j = 0;
+                                for (int j = 1; j < n_top; ++j) {
+                                    if (top_cands[j].first < top_cands[min_j].first) min_j = j;
+                                }
+                                if (sc > top_cands[min_j].first) top_cands[min_j] = { sc, e };
+                            }
+                        }
+                        for (int j = 0; j < n_top; ++j) {
+                            const int32_t pe = top_cands[j].second;
+                            for (const ggml_tensor * nw : nl.experts) {
+                                ssd.enqueue_async((const uint8_t *) nw->data + pe*nw->nb[2], nw->nb[2], false);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -983,6 +1322,10 @@ struct llama_moe_cache::impl {
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+        }
+        if (ssd.enabled) {
+            LLAMA_LOG_INFO("llama_moe_cache: SSD stream: prefetches = %zu (%.2f MiB), evicted page-cache released = %.2f MiB\n",
+                ssd.n_prefetches.load(), ssd.bytes_prefetched.load()/1024.0/1024.0, ssd.bytes_released.load()/1024.0/1024.0);
         }
     }
 };
@@ -1044,7 +1387,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
-    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    pimpl->layers[pimpl->phys_of[il]].n_used = (int32_t) selected_experts->ne[0];
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);

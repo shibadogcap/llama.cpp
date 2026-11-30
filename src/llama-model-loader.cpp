@@ -10,10 +10,19 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
 #include <unordered_set>
+
+#if !defined(_WIN32) && defined(__has_include)
+#  if __has_include(<unistd.h>) && __has_include(<sys/mman.h>)
+#    include <unistd.h>
+#    include <sys/mman.h>
+#    define LLAMA_LOADER_HAS_MADVISE 1
+#  endif
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1607,7 +1616,12 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            const char * env_ssd = std::getenv("INKLING_SSD_STREAM");
+            const bool ssd_stream = (env_ssd != nullptr && std::atoi(env_ssd) != 0);
+            const size_t prefetch_size = (prefetch && use_mmap && !ssd_stream) ? -1 : 0;
+            if (ssd_stream && idx == 0) {
+                LLAMA_LOG_INFO("%s: INKLING_SSD_STREAM=1: disabling whole-file startup prefetch for low-RAM SSD streaming\n", __func__);
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1916,6 +1930,22 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+#if defined(LLAMA_LOADER_HAS_MADVISE)
+                // Under INKLING_SSD_STREAM=1, release file-backed mmap pages once copied to GPU
+                // so Dense weights (~1.5-2 GiB) are not double-resident in host RAM on 8 GB devices.
+                static const bool ssd_stream_drop_gpu_copies = []() {
+                    const char * e = std::getenv("INKLING_SSD_STREAM");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                if (ssd_stream_drop_gpu_copies && !ggml_backend_buffer_is_host(cur->buffer)) {
+                    static const size_t ps = (size_t) sysconf(_SC_PAGESIZE);
+                    uintptr_t p0 = ((uintptr_t) data + ps - 1) & ~(ps - 1);
+                    uintptr_t p1 = ((uintptr_t) data + n_size) & ~(ps - 1);
+                    if (p1 > p0) {
+                        madvise((void *) p0, p1 - p0, MADV_DONTNEED);
+                    }
+                }
+#endif
             }
         } else {
             const auto & file = files.at(weight->idx);

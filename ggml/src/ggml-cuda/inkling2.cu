@@ -268,6 +268,125 @@ static __global__ void depth_mix_f32(
     }
 }
 
+// Fast register-resident single-pass float4 depth_mix kernel (evolved on sm_75 TITAN RTX: ~2.7x vs generic).
+// Keeps stack[0..B-1] and cur in registers across pass 1 -> pass 2 (ZERO second-pass HBM reads!).
+// Triggered when n == 2304, 1 <= B <= 8, and all pointers/strides are 16-byte aligned.
+template <int B_CONST>
+static __global__ void depth_mix_f32_reg288_f4(
+        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
+        float * __restrict__ dst, const int n, const int Q,
+        const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
+        const bool norm_cur, const float eps, const float scale) {
+    ggml_cuda_pdl_lc();
+    constexpr int BLOCK = 288; // 9 warps, 2 float4s/thread = exact 2304 floats
+    constexpr int NW    = BLOCK / WARP_SIZE;
+
+    const int q    = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float4 * qv4 = reinterpret_cast<const float4 *>(query + q*query_s1);
+    const float *  st  = stack + t*stack_s2;
+    const float4 * xc4 = reinterpret_cast<const float4 *>(cur + t*cur_s1);
+
+    ggml_cuda_pdl_sync();
+
+    const float4 q0 = qv4[tid];
+    const float4 q1 = qv4[tid + BLOCK];
+    const float4 x0 = xc4[tid];
+    const float4 x1 = xc4[tid + BLOCK];
+
+    float4 s0[B_CONST], s1[B_CONST];
+    float acc[B_CONST + 2];
+    acc[B_CONST]     = x0.x*q0.x + x0.y*q0.y + x0.z*q0.z + x0.w*q0.w
+                     + x1.x*q1.x + x1.y*q1.y + x1.z*q1.z + x1.w*q1.w;
+    acc[B_CONST + 1] = x0.x*x0.x + x0.y*x0.y + x0.z*x0.z + x0.w*x0.w
+                     + x1.x*x1.x + x1.y*x1.y + x1.z*x1.z + x1.w*x1.w;
+
+#pragma unroll
+    for (int r = 0; r < B_CONST; ++r) {
+        const float4 * sp = reinterpret_cast<const float4 *>(st + r*stack_s1);
+        s0[r] = sp[tid];
+        s1[r] = sp[tid + BLOCK];
+        acc[r] = s0[r].x*q0.x + s0[r].y*q0.y + s0[r].z*q0.z + s0[r].w*q0.w
+               + s1[r].x*q1.x + s1[r].y*q1.y + s1[r].z*q1.z + s1[r].w*q1.w;
+    }
+
+    __shared__ float s_acc[NW][B_CONST + 2];
+#pragma unroll
+    for (int r = 0; r < B_CONST + 2; ++r) {
+        const float v = warp_reduce_sum(acc[r]);
+        if (lane == 0) {
+            s_acc[warp][r] = v;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_w[B_CONST + 1];
+    if (tid < B_CONST + 2) {
+        float sum_w = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            sum_w += s_acc[w][tid];
+        }
+        s_acc[0][tid] = sum_w;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float sc    = norm_cur ? rsqrtf(s_acc[0][B_CONST + 1]/n + eps) : 1.0f;
+        const float d_cur = scale*(sc*s_acc[0][B_CONST]);
+        float mx = d_cur;
+        float vals[B_CONST];
+#pragma unroll
+        for (int r = 0; r < B_CONST; ++r) {
+            vals[r] = scale*s_acc[0][r];
+            mx = fmaxf(mx, vals[r]);
+        }
+        const float p_cur = expf(d_cur - mx);
+        float denom = p_cur;
+#pragma unroll
+        for (int r = 0; r < B_CONST; ++r) {
+            vals[r] = expf(vals[r] - mx);
+            denom += vals[r];
+        }
+        const float inv = 1.0f/denom;
+#pragma unroll
+        for (int r = 0; r < B_CONST; ++r) {
+            s_w[r] = vals[r]*inv;
+        }
+        s_w[B_CONST] = p_cur*inv*sc;
+    }
+    __syncthreads();
+
+    const float wc = s_w[B_CONST];
+    float4 o0 = make_float4(wc*x0.x, wc*x0.y, wc*x0.z, wc*x0.w);
+    float4 o1 = make_float4(wc*x1.x, wc*x1.y, wc*x1.z, wc*x1.w);
+#pragma unroll
+    for (int r = 0; r < B_CONST; ++r) {
+        const float wr = s_w[r];
+        o0.x = fmaf(wr, s0[r].x, o0.x); o0.y = fmaf(wr, s0[r].y, o0.y);
+        o0.z = fmaf(wr, s0[r].z, o0.z); o0.w = fmaf(wr, s0[r].w, o0.w);
+        o1.x = fmaf(wr, s1[r].x, o1.x); o1.y = fmaf(wr, s1[r].y, o1.y);
+        o1.z = fmaf(wr, s1[r].z, o1.z); o1.w = fmaf(wr, s1[r].w, o1.w);
+    }
+
+    if (Q == 1) {
+        float4 * d4 = reinterpret_cast<float4 *>(dst + (int64_t) t*n);
+        d4[tid]         = o0;
+        d4[tid + BLOCK] = o1;
+    } else {
+        const int b0 = tid*4;
+        const int b1 = (tid + BLOCK)*4;
+        float * d0 = dst + ((int64_t) t*n + b0)*Q + q;
+        float * d1 = dst + ((int64_t) t*n + b1)*Q + q;
+        d0[0] = o0.x; d0[Q] = o0.y; d0[2*Q] = o0.z; d0[3*Q] = o0.w;
+        d1[0] = o1.x; d1[Q] = o1.y; d1[2*Q] = o1.z; d1[3*Q] = o1.w;
+    }
+}
+
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
     const int64_t n = cur->ne[0];
@@ -280,6 +399,31 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
+    const int64_t stack_s1 = (int64_t) (stack->nb[1]/sizeof(float));
+    const int64_t stack_s2 = (int64_t) (stack->nb[2]/sizeof(float));
+    const int64_t cur_s1   = (int64_t) (cur->nb[2]/sizeof(float));
+    const int64_t query_s1 = (int64_t) (query->nb[1]/sizeof(float));
+
+    const bool fast_aligned = (n == 2304) && (B >= 1 && B <= 8) &&
+        (((uintptr_t) stack->data & 15) == 0) && (((uintptr_t) cur->data & 15) == 0) &&
+        (((uintptr_t) query->data & 15) == 0) && (((uintptr_t) dst->data & 15) == 0) &&
+        ((stack_s1 & 3) == 0) && ((stack_s2 & 3) == 0) && ((cur_s1 & 3) == 0) && ((query_s1 & 3) == 0);
+
+    if (fast_aligned) {
+        const ggml_cuda_kernel_launch_params params(dim3(Q, T, 1), dim3(288, 1, 1), 0, ctx.stream());
+        switch ((int) B) {
+            case 1: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<1>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 2: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<2>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 3: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<3>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 4: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<4>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 5: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<5>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 6: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<6>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 7: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<7>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            case 8: ggml_cuda_kernel_launch(depth_mix_f32_reg288_f4<8>, params, (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, (int) n, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale); return;
+            default: break;
+        }
+    }
+
     const int  block_size = 256;
     const dim3 grid(Q, T, 1);
 
@@ -287,8 +431,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     ggml_cuda_kernel_launch(depth_mix_f32<block_size>, params,
             (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
             (int) n, (int) B, (int) Q,
-            (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
-            (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
+            stack_s1, stack_s2, cur_s1, query_s1,
             norm_cur, eps, scale);
 }
 

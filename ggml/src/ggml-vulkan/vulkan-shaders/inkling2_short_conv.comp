@@ -1,0 +1,114 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling2 ShortConv (static + optional dynamic per-head taps + scale + optional residual add + state update):
+//   Matches ggml-cuda/inkling2.cu `short_conv_f32` bit-for-bit, including safe in-place state update (past == state
+//   for single-run decode Ts <= 8, since each thread reads its own past[c, s] completely into registers before writing!).
+
+layout (binding = 0) readonly  buffer PastBuf  { float data_past[]; };
+layout (binding = 1) readonly  buffer CurBuf   { float data_cur[]; };
+layout (binding = 2) readonly  buffer WBuf     { float data_w[]; };
+layout (binding = 3) readonly  buffer DynBuf   { float data_dyn[]; };
+layout (binding = 4) readonly  buffer ResBuf   { float data_res[]; };
+layout (binding = 5) writeonly buffer DstBuf   { float data_dst[]; };
+layout (binding = 6) writeonly buffer StateBuf { float data_state[]; };
+
+layout (local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t past_s1;
+    uint32_t past_s2;
+    uint32_t dyn_s1;
+    uint32_t n_heads;
+    uint32_t state_slot_s;
+    uint32_t state_ch_s;
+    uint32_t state_seq_s;
+    uint32_t kw;
+    uint32_t run_len;
+    uint32_t C;
+    uint32_t K;
+    uint32_t Ts;
+    uint32_t S;
+    uint32_t has_dyn;
+    uint32_t has_res;
+    float scale;
+    float bias;
+} p;
+
+const uint32_t MAX_K = 8u;
+
+void main() {
+    const uint32_t c = gl_GlobalInvocationID.x;
+    if (c >= p.C) {
+        return;
+    }
+
+    const uint32_t K  = p.K;
+    const uint32_t K1 = K - 1u;
+
+    float w[MAX_K];
+    for (uint32_t m = 0u; m < MAX_K; ++m) {
+        w[m] = (m >= MAX_K - K) ? data_w[c * K + (m - (MAX_K - K))] : 0.0;
+    }
+
+    const uint32_t n_runs = (p.Ts + p.run_len - 1u) / p.run_len;
+    const uint32_t total_runs = p.S * n_runs;
+    const uint32_t ch_per_head = (p.has_dyn != 0u && p.n_heads > 0u) ? (p.C / p.n_heads) : 1u;
+
+    for (uint32_t r = gl_WorkGroupID.y; r < total_runs; r += gl_NumWorkGroups.y) {
+        const uint32_t s  = r / n_runs;
+        const uint32_t t0 = (r - s * n_runs) * p.run_len;
+        const uint32_t t1 = min(t0 + p.run_len, p.Ts);
+
+        const uint32_t pc_off = c * p.past_s1 + s * p.past_s2;
+        const uint32_t xc_off = s * p.Ts * p.C + c;
+
+        // Preload past[c, s] completely into registers BEFORE any state write!
+        float x[MAX_K];
+        for (uint32_t m = 0u; m < MAX_K - 1u; ++m) {
+            const int32_t j = int32_t(t0) + int32_t(m) - int32_t(MAX_K - K);
+            if (j < 0) {
+                x[m] = 0.0;
+            } else if (uint32_t(j) < K1) {
+                x[m] = data_past[pc_off + uint32_t(j)];
+            } else {
+                x[m] = data_cur[xc_off + (uint32_t(j) - K1) * p.C];
+            }
+        }
+
+        for (uint32_t ts = t0; ts < t1; ++ts) {
+            const uint32_t t = s * p.Ts + ts;
+            x[MAX_K - 1u] = data_cur[xc_off + ts * p.C];
+
+            float y = 0.0;
+            for (uint32_t m = 0u; m < MAX_K; ++m) {
+                y += x[m] * w[m];
+            }
+
+            if (p.has_dyn != 0u) {
+                const uint32_t d_off = t * p.dyn_s1 + (c / ch_per_head) * K;
+                for (uint32_t lag = 0u; lag < K; ++lag) {
+                    y += x[MAX_K - 1u - lag] * data_dyn[d_off + lag];
+                }
+            }
+
+            float o = p.scale * (x[MAX_K - 1u] + y) + p.bias;
+            if (p.has_res != 0u) {
+                o += data_res[t * p.C + c];
+            }
+            data_dst[t * p.C + c] = o;
+
+            for (uint32_t m = 0u; m < MAX_K - 1u; ++m) {
+                x[m] = x[m + 1u];
+            }
+
+            if (ts + p.kw >= p.Ts) {
+                const uint32_t st_off = (p.Ts - 1u - ts) * p.state_slot_s + c * p.state_ch_s + s * p.state_seq_s;
+                for (uint32_t m = MAX_K - K; m < MAX_K - 1u; ++m) {
+                    data_state[st_off + (m - (MAX_K - K))] = x[m];
+                }
+            }
+        }
+    }
+}

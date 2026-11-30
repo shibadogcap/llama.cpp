@@ -82,12 +82,15 @@ public:
 
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    llama_kv_cache * get_mem_idx() const;
 
 private:
     const llama_hparams & hparams;
+    llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+    const std::unique_ptr<llama_kv_cache> mem_idx; // optional Inkling QSA indexer raw-key cache (Global 8 layers only)
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {
@@ -127,6 +130,7 @@ public:
 
     const llama_kv_cache_iswa_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
+    const llama_kv_cache_context * get_idx() const;
 
 private:
     // the index of the next ubatch to process
@@ -136,6 +140,7 @@ private:
 
     const llama_memory_context_ptr ctx_attn;
     const llama_memory_context_ptr ctx_recr;
+    const llama_memory_context_ptr ctx_idx;
 
     const llama_memory_status status;
 };

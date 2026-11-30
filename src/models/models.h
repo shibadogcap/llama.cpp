@@ -2655,6 +2655,26 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
     };
 
+    struct prerouter_step {
+        ggml_tensor * fc1_w      = nullptr;
+        ggml_tensor * fc1_b      = nullptr;
+        ggml_tensor * fc2_w      = nullptr;
+        ggml_tensor * fc2_b      = nullptr;
+        ggml_tensor * shortcut_w = nullptr;
+        ggml_tensor * shortcut_b = nullptr;
+        ggml_tensor * score_bias = nullptr;
+    };
+
+    struct qsa_layer {
+        ggml_tensor * wq            = nullptr; // F16 [n_embd, h_idx*d_idx]
+        ggml_tensor * wk            = nullptr; // F16 [n_embd, d_idx]
+        ggml_tensor * q_norm        = nullptr; // F32 [d_idx]
+        ggml_tensor * k_norm        = nullptr; // F32 [d_idx]
+        ggml_tensor * w_head_scaled = nullptr; // F32 [h_idx], pre-divided by sqrt(d_idx)
+    };
+
+    class llm_graph_input_qsa;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
@@ -2678,8 +2698,19 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * build_inputs();
         // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr,
+                int32_t semi_shared_k = 0, bool is_core_pass0 = false, bool is_core_later = false,
+                ggml_tensor ** pass0_pinned = nullptr,
+                ggml_tensor * prev_pred_biased = nullptr,
+                const prerouter_step * next_pr_step = nullptr,
+                ggml_tensor ** out_next_pred_biased = nullptr,
+                int32_t k_override = 0,
+                const qsa_layer * qsa_l = nullptr,
+                llm_graph_input_qsa * inp_qsa = nullptr,
+                int32_t qsa_budget = 0);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
+        llm_graph_input_qsa * build_inp_qsa(int32_t qsa_sink, int32_t qsa_local);
+        ggml_tensor * build_qsa_mask(ggml_tensor * feat, const qsa_layer & qsa_l, llm_graph_input_qsa * inp_qsa, int32_t qsa_budget, int il);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
         llm_graph_input_rs                  * recr = nullptr;
@@ -2716,6 +2747,25 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
+
+    // runtime overrides for local low-RAM looped MoE acceleration
+    int32_t moe_topk_override  = 0; // INKLING_MOE_TOPK (decode / default K, e.g. 4)
+    int32_t moe_topk_prefill   = 0; // INKLING_MOE_TOPK_PREFILL (n_tokens > 1, e.g. 8)
+    int32_t moe_topk_core      = 0; // INKLING_MOE_TOPK_CORE (optional sandwich core K during prefill, e.g. 2)
+    int32_t loop_semi_shared   = 0; // INKLING_LOOP_SEMI_SHARED (e.g. 2)
+
+    // optional 47-step 1-step lookahead prerouter loaded from INKLING_PREROUTER_PATH
+    std::vector<prerouter_step> prerouter_steps;
+    ggml_context_ptr            prerouter_ctx;
+    ggml_backend_buffer_ptr     prerouter_buf;
+
+    // optional QSA block-sparse indexer loaded from INKLING_QSA_INDEXER_PATH (QSAW v1 binary, 22.5 MiB)
+    std::map<int, qsa_layer>    qsa_layers; // keyed by virtual layer visit (5,11,17,23,29,35,41,47)
+    ggml_context_ptr            qsa_ctx;
+    ggml_backend_buffer_ptr     qsa_buf;
+    int32_t                     qsa_budget = 2048; // INKLING_QSA_BUDGET
+    int32_t                     qsa_local  = 256;  // INKLING_QSA_LOCAL
+    int32_t                     qsa_sink   = 16;   // INKLING_QSA_SINK
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);

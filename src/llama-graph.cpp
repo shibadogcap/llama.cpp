@@ -1952,6 +1952,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
+    // When MoE experts are explicitly placed on host (--cpu-moe) and the MoE cache does not cover this ubatch
+    // (e.g. prefill where slots == nullptr), keep MUL_MAT_ID on CPU so the scheduler does not try to stage
+    // ~4.3 GiB of host experts onto low-VRAM / iGPU DEVICE_LOCAL heaps (causing ErrorOutOfDeviceMemory).
+    if (slots == nullptr && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer) &&
+        backend_cpu != nullptr && sched != nullptr) {
+        static const bool force_gpu_prefill = std::getenv("INKLING_CPU_MOE_GPU_PREFILL") != nullptr;
+        if (!force_gpu_prefill) {
+            ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
+        }
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
@@ -2748,7 +2759,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = (uint32_t) n_expert_used;
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -3760,7 +3771,8 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias_table = nullptr,
-        ggml_tensor * bias_indices = nullptr) {
+        ggml_tensor * bias_indices = nullptr,
+            int64_t   n_kv_max = 0) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3826,7 +3838,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices,
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, n_kv_max, kq_scale, il, bias_table, bias_indices,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
@@ -4513,7 +4525,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias_table,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * kq_mask_override,
+            int64_t   n_kv_max) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4522,9 +4536,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * indices = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * kq_mask = kq_mask_override != nullptr ? kq_mask_override : attn_mask.raw;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias_table, indices);
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr,
+            sinks, nullptr, kq_scale, il, bias_table, indices, n_kv_max);
 }
 
 void llm_graph_context::build_dense_out(

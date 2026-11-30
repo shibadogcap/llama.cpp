@@ -295,8 +295,147 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
+// QSA block-sparse indexer graph inputs for Inkling-2-Mini (kpool=4, NoPE, Global 8 layers)
+class llama_model_inkling2::llm_graph_input_qsa : public llm_graph_input_i {
+public:
+    llm_graph_input_qsa(const llama_kv_cache_context * mctx_idx, int32_t qsa_sink, int32_t qsa_local) :
+        mctx_idx(mctx_idx), qsa_sink(qsa_sink), qsa_local(qsa_local) {}
+    virtual ~llm_graph_input_qsa() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!pool_idxs->buffer || !pool_mask->buffer || !tail_idxs->buffer) {
+            return;
+        }
+        mctx_idx->set_input_kpool(pool_idxs, nullptr, pool_mask, tail_idxs, ubatch, 4, qsa_sink, qsa_local);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * hm = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
+        mctx_idx = hm->get_idx();
+        if (!mctx_idx) {
+            return false;
+        }
+        bool ok = true;
+        ok &= pool_idxs->ne[1] == n_pool(mctx_idx, params.cparams.n_seq_max);
+        ok &= tail_idxs->ne[1] == params.ubatch.n_tokens;
+        return ok;
+    }
+
+    static int64_t n_pool(const llama_kv_cache_context * mctx, uint32_t n_seq_max) {
+        return mctx->get_n_kv() / 4 + n_seq_max;
+    }
+
+    ggml_tensor * pool_idxs = nullptr; // I32 [4, n_pool]
+    ggml_tensor * pool_pos  = nullptr; // I32 [n_pool*n_pos_per_embd]
+    ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * tail_idxs = nullptr; // I32 [4, n_tokens]
+
+    const llama_kv_cache_context * mctx_idx;
+    int32_t qsa_sink;
+    int32_t qsa_local;
+};
+
+llama_model_inkling2::llm_graph_input_qsa * llama_model_inkling2::graph::build_inp_qsa(int32_t qsa_sink, int32_t qsa_local) {
+    const auto * mctx_idx = inp->mctx->get_idx();
+    const ggml_tensor * base_mask = inp->get_attn()->self_attn_mask.raw;
+    if (!mctx_idx || !base_mask || base_mask->ne[3] != 1) {
+        return nullptr;
+    }
+    const int64_t np = llm_graph_input_qsa::n_pool(mctx_idx, cparams.n_seq_max);
+    auto qin = std::make_unique<llm_graph_input_qsa>(mctx_idx, qsa_sink, qsa_local);
+    qin->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, np);
+    qin->pool_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, np * hparams.n_pos_per_embd());
+    qin->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, np, n_tokens);
+    qin->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, n_tokens);
+    ggml_set_input(qin->pool_idxs);
+    ggml_set_input(qin->pool_pos);
+    ggml_set_input(qin->pool_mask);
+    ggml_set_input(qin->tail_idxs);
+    return (llm_graph_input_qsa *) res->add_input(std::move(qin));
+}
+
+ggml_tensor * llama_model_inkling2::graph::build_qsa_mask(
+        ggml_tensor * feat, const qsa_layer & qsa_l, llm_graph_input_qsa * inp_qsa, int32_t qsa_budget, int il) {
+    if (!inp_qsa || !inp_qsa->mctx_idx) {
+        return nullptr;
+    }
+    const auto * mctx_idx = inp_qsa->mctx_idx;
+    const int64_t n_kv = mctx_idx->get_n_kv();
+
+    // Always project and store raw indexer keys (d=128) into the Global-only indexer cache
+    ggml_tensor * k_raw = ggml_mul_mat(ctx0, qsa_l.wk, feat); // [128, n_tokens]
+    ggml_tensor * k_3d  = ggml_reshape_3d(ctx0, k_raw, 128, 1, n_tokens);
+    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, k_3d, inp->get_attn()->get_k_idxs(), il));
+
+    // Only sparsify once cached context exceeds the QSA budget
+    if (n_kv <= qsa_budget) {
+        return nullptr;
+    }
+
+    const int64_t n_pool = inp_qsa->pool_idxs->ne[1];
+    ggml_tensor * k_all = mctx_idx->get_k(ctx0, il); // [128, 1, n_kv, 1]
+    ggml_tensor * k_2d  = ggml_view_2d(ctx0, k_all, 128, n_kv, k_all->nb[2], 0);
+
+    ggml_tensor * rows = ggml_get_rows(ctx0, k_2d, ggml_reshape_1d(ctx0, inp_qsa->pool_idxs, 4 * n_pool));
+    rows = ggml_reshape_3d(ctx0, rows, 128, 4, n_pool);
+
+    ggml_tensor * pooled = nullptr;
+    for (int64_t m = 0; m < 4; ++m) {
+        ggml_tensor * sl = ggml_view_2d(ctx0, rows, 128, n_pool, rows->nb[2], m * rows->nb[1]);
+        pooled = pooled ? ggml_add(ctx0, pooled, sl) : ggml_cont(ctx0, sl);
+    }
+    pooled = ggml_scale(ctx0, pooled, 0.25f);
+    pooled = ggml_mul(ctx0, ggml_rms_norm(ctx0, pooled, 1e-6f), qsa_l.k_norm);
+    pooled = ggml_reshape_3d(ctx0, pooled, 128, 1, n_pool);
+    cb(pooled, "qsa_pool_k", il);
+
+    ggml_tensor * iq = ggml_mul_mat(ctx0, qsa_l.wq, feat); // [512, n_tokens]
+    iq = ggml_reshape_3d(ctx0, iq, 128, 4, n_tokens);
+    iq = ggml_mul(ctx0, ggml_rms_norm(ctx0, iq, 1e-6f), qsa_l.q_norm);
+    cb(iq, "qsa_q", il);
+
+    ggml_tensor * w_rep = ggml_repeat(ctx0, qsa_l.w_head_scaled, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 4, n_tokens));
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, w_rep, inp_qsa->pool_mask); // [n_pool, n_tokens]
+    cb(score, "qsa_score", il);
+
+    const int64_t n_top_pool = std::max<int64_t>(1, std::min<int64_t>(n_pool, qsa_budget / 4 - 1));
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens]
+    cb(top_k, "qsa_top_k", il);
+
+    ggml_tensor * base_mask = inp->get_attn()->self_attn_mask.raw; // [n_kv, n_tokens_pad, 1, 1]
+    const int64_t n_tokens_pad = base_mask->ne[1];
+    // View only the active `n_tokens` rows so top_k / score / tail_idxs (ne[1] == n_tokens) never read OOB!
+    ggml_tensor * mask_2d = ggml_view_2d(ctx0, base_mask, base_mask->ne[0], n_tokens, base_mask->nb[1], 0);
+
+    ggml_tensor * sel = nullptr;
+    if (cparams.fused_top_k_mask) {
+        sel = ggml_top_k_mask(ctx0, mask_2d, top_k, score, inp_qsa->pool_idxs, inp_qsa->tail_idxs);
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+    } else {
+        ggml_tensor * cells = ggml_get_rows(ctx0, inp_qsa->pool_idxs,
+                ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool * n_tokens));
+        cells = ggml_reshape_2d(ctx0, cells, 4 * n_top_pool, n_tokens);
+        cells = ggml_concat(ctx0, cells, inp_qsa->tail_idxs, 0);
+        sel   = build_top_k_mask(mask_2d, cells, il);
+    }
+    if (n_tokens_pad > n_tokens) {
+        sel = ggml_pad(ctx0, sel, 0, n_tokens_pad - n_tokens, 0, 0);
+    }
+    cb(sel, "qsa_sel", il);
+    return ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
+}
+
 ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-        ggml_tensor * messages, const loop_layer * loop) {
+        ggml_tensor * messages, const loop_layer * loop,
+        int32_t semi_shared_k, bool is_core_pass0, bool is_core_later,
+        ggml_tensor ** pass0_pinned,
+        ggml_tensor * prev_pred_biased,
+        const prerouter_step * next_pr_step,
+        ggml_tensor ** out_next_pred_biased,
+        int32_t k_override,
+        const qsa_layer * qsa_l,
+        llm_graph_input_qsa * inp_qsa,
+        int32_t qsa_budget) {
     GGML_ASSERT(!messages == !loop);
 
     const auto & layer = model.layers[il];
@@ -333,6 +472,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
         }
     }
+
+    // Save pre-norm Q input feature for optional QSA block-sparse indexer (matches Strata/QSAW v3)
+    ggml_tensor * qsa_feat = (!is_swa && qsa_l != nullptr) ? inputs[0] : nullptr;
 
     if (is_swa && messages) {
         for (int j = 0; j < 3; ++j) {
@@ -385,9 +527,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         sinks = zero;
 
+        ggml_tensor * qsa_mask = (qsa_feat != nullptr && inp_qsa != nullptr)
+            ? build_qsa_mask(qsa_feat, *qsa_l, inp_qsa, qsa_budget, il)
+            : nullptr;
+        const int64_t qsa_n_kv_max = qsa_mask != nullptr ? qsa_budget : 0;
+
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il,
+                qsa_mask, qsa_n_kv_max);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
@@ -412,6 +560,64 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
+    ggml_tensor * router_logits_in    = nullptr;
+    ggml_tensor * selected_experts_in = nullptr;
+    const int64_t k_used = k_override > 0 ? k_override : hparams.n_expert_used(il);
+    const bool need_custom_sel = (prev_pred_biased != nullptr) || (next_pr_step != nullptr) ||
+                                 (semi_shared_k > 0 && (is_core_pass0 || is_core_later));
+
+    if (need_custom_sel) {
+        const int64_t n_exp  = hparams.n_expert;
+
+        ggml_tensor * sel_scores = prev_pred_biased;
+        if (sel_scores == nullptr) {
+            router_logits_in = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
+            ggml_tensor * p  = ggml_sigmoid(ctx0, router_logits_in);
+            sel_scores = layer.ffn_exp_probs_b ? ggml_add(ctx0, p, layer.ffn_exp_probs_b) : p;
+        }
+
+        if (is_core_later && semi_shared_k > 0 && pass0_pinned != nullptr && *pass0_pinned != nullptr) {
+            const int64_t pin_k = std::min<int64_t>(semi_shared_k, k_used);
+            const int64_t rem_k = k_used - pin_k;
+            ggml_tensor * pinned = *pass0_pinned; // [pin_k, n_tokens] I32
+            if (rem_k > 0) {
+                ggml_tensor * masked_3d = ggml_reshape_3d(ctx0, ggml_dup(ctx0, sel_scores), 1, n_exp, n_tokens);
+                ggml_tensor * neg_inf   = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, pin_k, n_tokens), -INFINITY);
+                ggml_tensor * masked    = ggml_reshape_2d(ctx0, ggml_set_rows(ctx0, masked_3d, neg_inf, pinned), n_exp, n_tokens);
+                ggml_tensor * extra     = ggml_argsort_top_k(ctx0, masked, rem_k); // [rem_k, n_tokens] I32
+                selected_experts_in     = ggml_concat(ctx0, pinned, extra, 0);     // [k_used, n_tokens] I32
+            } else {
+                selected_experts_in = pinned;
+            }
+        } else {
+            selected_experts_in = ggml_argsort_top_k(ctx0, sel_scores, k_used); // [k_used, n_tokens] I32
+        }
+
+        if (is_core_pass0 && semi_shared_k > 0 && pass0_pinned != nullptr) {
+            const int64_t pin_k = std::min<int64_t>(semi_shared_k, k_used);
+            *pass0_pinned = ggml_cont(ctx0, ggml_view_2d(ctx0, selected_experts_in, pin_k, n_tokens, selected_experts_in->nb[1], 0));
+        }
+
+        if (next_pr_step != nullptr && out_next_pred_biased != nullptr) {
+            // Compute 1-step lookahead prerouter scores for virtual step v+1 using standard GGML ops (Vulkan/CUDA/CPU compatible)
+            ggml_tensor * h_norm = ggml_rms_norm(ctx0, cur, 1e-6f); // [n_embd, n_tokens]
+            const int64_t oh_k   = std::min<int64_t>(3, k_used);
+            ggml_tensor * oh_ids = oh_k == k_used ? selected_experts_in :
+                ggml_cont(ctx0, ggml_view_2d(ctx0, selected_experts_in, oh_k, n_tokens, selected_experts_in->nb[1], 0));
+            ggml_tensor * zeros  = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_exp, n_tokens), 0.0f);
+            ggml_tensor * ones   = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, oh_k, n_tokens), 1.0f);
+            ggml_tensor * onehot = ggml_reshape_2d(ctx0, ggml_set_rows(ctx0, zeros, ones, oh_ids), n_exp, n_tokens);
+
+            ggml_tensor * pr_in = ggml_concat(ctx0, h_norm, onehot, 0); // [n_embd + n_exp, n_tokens]
+            ggml_tensor * h1    = ggml_add(ctx0, ggml_mul_mat(ctx0, next_pr_step->fc1_w, pr_in), next_pr_step->fc1_b);
+            h1                  = ggml_gelu_erf(ctx0, h1);
+            ggml_tensor * delta = ggml_add(ctx0, ggml_mul_mat(ctx0, next_pr_step->fc2_w, h1), next_pr_step->fc2_b);
+            ggml_tensor * sc    = ggml_add(ctx0, ggml_mul_mat(ctx0, next_pr_step->shortcut_w, h_norm), next_pr_step->shortcut_b);
+            ggml_tensor * pred  = ggml_add(ctx0, sc, delta);
+            *out_next_pred_biased = ggml_add(ctx0, ggml_sigmoid(ctx0, pred), next_pr_step->score_bias);
+        }
+    }
+
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             nullptr,
@@ -419,13 +625,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             layer.ffn_down_exps,
             layer.ffn_exp_probs_b,
             hparams.n_expert,
-            hparams.n_expert_used(il),
+            k_used,
             LLM_FFN_SITU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
             il,
-            nullptr,
-            layer.ffn_gate_up_exps);
+            router_logits_in,
+            layer.ffn_gate_up_exps,
+            selected_experts_in);
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);
