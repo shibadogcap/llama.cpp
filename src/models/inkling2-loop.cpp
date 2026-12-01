@@ -287,6 +287,135 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader & ml) {
         }
         std::fclose(f);
     }
+
+    // Optional: load Coda-preserving 24/48L or 36/48L LLKV+QSA projector (`LLK1` v1 binary, ~5-9 MiB)
+    const char * llkv_path = std::getenv("INKLING_LLKV_PATH");
+    if (llkv_path && llkv_path[0] != '\0') {
+        if (const char * em = std::getenv("INKLING_LLKV_MIN_TOKENS")) {
+            const int32_t v = std::atoi(em);
+            if (v >= 64) { llkv_min_tokens = v; }
+        }
+        FILE * f = std::fopen(llkv_path, "rb");
+        if (!f) {
+            throw std::runtime_error(format("inkling2_loop: failed to open LLKV projector '%s'", llkv_path));
+        }
+        int32_t hdr[8] = {};
+        if (std::fread(hdr, sizeof(int32_t), 8, f) != 8) {
+            std::fclose(f);
+            throw std::runtime_error("inkling2_loop: failed reading LLK1 header");
+        }
+        const int32_t magic     = hdr[0];
+        const int32_t ver       = hdr[1];
+        const int32_t mode_l    = hdr[2];
+        const int32_t in_dim    = hdr[3];
+        const int32_t hidden    = hdr[4];
+        const int32_t kv_dim    = hdr[5];
+        const int32_t qsa_dim   = hdr[6];
+        const int32_t n_targets = hdr[7];
+        const int64_t expected_kv = hparams.n_embd_head_k(0) * hparams.n_head_kv(0);
+        if (magic != 0x314B4C4C || ver != 1 || (mode_l != 24 && mode_l != 36) ||
+            in_dim != (int32_t) hparams.n_embd || kv_dim != expected_kv || qsa_dim != 128 || n_targets <= 0 || n_targets > 8) {
+            std::fclose(f);
+            throw std::runtime_error(format("inkling2_loop: invalid LLK1 header magic=0x%x v=%d mode=%d in=%d hid=%d kv=%d qsa=%d nt=%d",
+                    magic, ver, mode_l, in_dim, hidden, kv_dim, qsa_dim, n_targets));
+        }
+        std::vector<int32_t> tgt_vls(n_targets), src_vls(n_targets);
+        if (std::fread(tgt_vls.data(), sizeof(int32_t), (size_t) n_targets, f) != (size_t) n_targets ||
+            std::fread(src_vls.data(), sizeof(int32_t), (size_t) n_targets, f) != (size_t) n_targets) {
+            std::fclose(f);
+            throw std::runtime_error("inkling2_loop: failed reading LLK1 target/src virtual layers");
+        }
+
+        // Convert virtual layer index -> cache slot index (Prelude 0..5, Pass0 6..17, Pass1 24..35, Pass2 36..47, Coda 18..23)
+        auto vl_to_slot = [&](int32_t vl) -> int32_t {
+            if (vl < (int32_t) core_end) { return vl; }
+            const int32_t core_len = (int32_t) (core_end - core_start);
+            const int32_t total_core_end = (int32_t) core_start + (int32_t) n_passes * core_len;
+            if (vl < total_core_end) { return n_phys + (vl - (int32_t) core_end); }
+            return (int32_t) core_end + (vl - total_core_end);
+        };
+
+        llkv_mode   = mode_l;
+        llkv_hidden = hidden;
+        const size_t n_tensors = 4 + (size_t) n_targets * 6;
+        ggml_init_params cparams = {
+            /*.mem_size   =*/ ggml_tensor_overhead() * (n_tensors + 8),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        llkv_ctx.reset(ggml_init(cparams));
+        llkv_fc1_w = ggml_new_tensor_2d(llkv_ctx.get(), GGML_TYPE_F16, in_dim, hidden);
+        llkv_fc1_b = ggml_new_tensor_1d(llkv_ctx.get(), GGML_TYPE_F32, hidden);
+        llkv_fc2_w = ggml_new_tensor_2d(llkv_ctx.get(), GGML_TYPE_F16, hidden, hidden);
+        llkv_fc2_b = ggml_new_tensor_1d(llkv_ctx.get(), GGML_TYPE_F32, hidden);
+        ggml_set_name(llkv_fc1_w, "llkv.fc1.w"); ggml_set_name(llkv_fc1_b, "llkv.fc1.b");
+        ggml_set_name(llkv_fc2_w, "llkv.fc2.w"); ggml_set_name(llkv_fc2_b, "llkv.fc2.b");
+
+        llkv_targets.clear();
+        std::vector<int32_t> tgt_slots(n_targets);
+        for (int i = 0; i < n_targets; ++i) {
+            const int32_t t_slot = vl_to_slot(tgt_vls[i]);
+            const int32_t s_slot = vl_to_slot(src_vls[i]);
+            tgt_slots[i] = t_slot;
+            auto & lt = llkv_targets[t_slot];
+            lt.src_slot = s_slot;
+            lt.wk   = ggml_new_tensor_2d(llkv_ctx.get(), GGML_TYPE_F16, hidden, kv_dim);
+            lt.bk   = ggml_new_tensor_1d(llkv_ctx.get(), GGML_TYPE_F32, kv_dim);
+            lt.wv   = ggml_new_tensor_2d(llkv_ctx.get(), GGML_TYPE_F16, hidden, kv_dim);
+            lt.bv   = ggml_new_tensor_1d(llkv_ctx.get(), GGML_TYPE_F32, kv_dim);
+            lt.wqsa = ggml_new_tensor_2d(llkv_ctx.get(), GGML_TYPE_F16, hidden, qsa_dim);
+            lt.bqsa = ggml_new_tensor_1d(llkv_ctx.get(), GGML_TYPE_F32, qsa_dim);
+            ggml_format_name(lt.wk,   "llkv.s%d.wk",   t_slot);
+            ggml_format_name(lt.bk,   "llkv.s%d.bk",   t_slot);
+            ggml_format_name(lt.wv,   "llkv.s%d.wv",   t_slot);
+            ggml_format_name(lt.bv,   "llkv.s%d.bv",   t_slot);
+            ggml_format_name(lt.wqsa, "llkv.s%d.wqsa", t_slot);
+            ggml_format_name(lt.bqsa, "llkv.s%d.bqsa", t_slot);
+        }
+
+        if (!ml.no_alloc) {
+            ggml_backend_buffer_type_t buft = select_buft(0);
+            llkv_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(llkv_ctx.get(), buft));
+            if (!llkv_buf) {
+                std::fclose(f);
+                throw std::runtime_error("inkling2_loop: failed to allocate LLKV projector buffer");
+            }
+            auto read_f16 = [&](ggml_tensor * t) {
+                const size_t nb = ggml_nbytes(t);
+                std::vector<uint8_t> tmp(nb);
+                if (std::fread(tmp.data(), 1, nb, f) != nb) {
+                    std::fclose(f);
+                    throw std::runtime_error(format("inkling2_loop: truncated LLK1 payload at '%s'", t->name));
+                }
+                ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+            };
+            auto read_f16_as_f32 = [&](ggml_tensor * t) {
+                const size_t n = (size_t) ggml_nelements(t);
+                std::vector<ggml_fp16_t> tmp16(n);
+                if (std::fread(tmp16.data(), sizeof(ggml_fp16_t), n, f) != n) {
+                    std::fclose(f);
+                    throw std::runtime_error(format("inkling2_loop: truncated LLK1 bias at '%s'", t->name));
+                }
+                std::vector<float> tmp32(n);
+                ggml_fp16_to_fp32_row(tmp16.data(), tmp32.data(), (int64_t) n);
+                ggml_backend_tensor_set(t, tmp32.data(), 0, n * sizeof(float));
+            };
+            read_f16(llkv_fc1_w); read_f16_as_f32(llkv_fc1_b);
+            read_f16(llkv_fc2_w); read_f16_as_f32(llkv_fc2_b);
+            for (int i = 0; i < n_targets; ++i) {
+                auto & lt = llkv_targets[tgt_slots[i]];
+                read_f16(lt.wk);   read_f16_as_f32(lt.bk);
+                read_f16(lt.wv);   read_f16_as_f32(lt.bv);
+                read_f16(lt.wqsa); read_f16_as_f32(lt.bqsa);
+            }
+            LLAMA_LOG_INFO("inkling2_loop: loaded Coda-preserving %d/48L LLKV+QSA projector (%d targets, %.2f MiB, min_tokens=%d) on %s\n",
+                    llkv_mode, n_targets,
+                    ggml_backend_buffer_get_size(llkv_buf.get()) / (1024.0 * 1024.0),
+                    llkv_min_tokens,
+                    ggml_backend_buffer_name(llkv_buf.get()));
+        }
+        std::fclose(f);
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
@@ -300,7 +429,8 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int32_t ss_k = m.loop_semi_shared;
     const bool has_pr  = !m.prerouter_steps.empty();
     const bool has_qsa = !m.qsa_layers.empty();
-    const bool is_prefill = n_tokens > 1;
+    // Treat batched multi-slot decode (1 token per sequence: n_tokens == ubatch.n_seqs) as decode, not prefill.
+    const bool is_prefill = n_tokens > (int64_t) ubatch.n_seqs;
     const int32_t k_edge = (is_prefill && m.moe_topk_prefill > 0) ? m.moe_topk_prefill : m.moe_topk_override;
     const int32_t k_core = (is_prefill && m.moe_topk_core > 0) ? m.moe_topk_core : k_edge;
 
@@ -334,9 +464,18 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     }
 
     // every pass starts from the prelude output
+    // Optional Coda-preserving 24/48L or 36/48L LLKV+QSA acceleration on intermediate prefill chunks (n_outputs == 0)!
+    const bool use_llkv = (m.llkv_mode == 24 || m.llkv_mode == 36) &&
+                          (n_tokens >= m.llkv_min_tokens) &&
+                          (n_outputs == 0) &&
+                          (!m.llkv_targets.empty());
+    const uint32_t exec_passes = !use_llkv ? m.n_passes : (m.llkv_mode == 24 ? 1u : std::min<uint32_t>(2u, m.n_passes));
+    std::map<int, ggml_tensor *> slot_k_cur;
+    std::map<int, ggml_tensor *> slot_v_cur;
+
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
+    for (uint32_t pass = 0; pass < exec_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
@@ -351,20 +490,65 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             const int v = visit++;
             res->t_layer_inp[v] = cur;
             ggml_tensor * next_pred = nullptr;
+            ggml_tensor * k_out = nullptr;
+            ggml_tensor * v_out = nullptr;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks, nullptr, nullptr,
                         ss_k, true, false, &pass0_pinned[ip - start],
                         pred_biased, next_pr(v), &next_pred, k_core,
-                        qsa_for(v), inp_qsa, m.qsa_budget);
+                        qsa_for(v), inp_qsa, m.qsa_budget,
+                        use_llkv ? &k_out : nullptr, use_llkv ? &v_out : nullptr);
             } else {
                 const auto & loop = m.loop_layers[ip - start];
                 cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop,
                         ss_k, false, true, &pass0_pinned[ip - start],
                         pred_biased, next_pr(v), &next_pred, k_core,
-                        qsa_for(v), inp_qsa, m.qsa_budget);
+                        qsa_for(v), inp_qsa, m.qsa_budget,
+                        use_llkv ? &k_out : nullptr, use_llkv ? &v_out : nullptr);
+            }
+            if (use_llkv && k_out && v_out) {
+                slot_k_cur[il] = k_out;
+                slot_v_cur[il] = v_out;
             }
             pred_biased = next_pred;
         }
+    }
+
+    if (use_llkv && exec_passes < m.n_passes) {
+        // Project skipped late Core pass Global KV + QSA v3 k_raw via compact O(T) residual MLP, keeping Coda exact!
+        ggml_tensor * h_norm = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps); // [n_embd, n_tokens]
+        ggml_tensor * h_p    = ggml_silu(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, m.llkv_fc1_w, h_norm), m.llkv_fc1_b));
+        h_p                  = ggml_silu(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, m.llkv_fc2_w, h_p),    m.llkv_fc2_b));
+
+        for (uint32_t pass = exec_passes; pass < m.n_passes; ++pass) {
+            for (int ip = start; ip < end; ++ip) {
+                const int il = m.n_phys + (pass - 1)*(end - start) + (ip - start);
+                const int v = visit++;
+                res->t_layer_inp[v] = cur;
+                auto it = m.llkv_targets.find(il);
+                if (it != m.llkv_targets.end()) {
+                    const auto & lt = it->second;
+                    const int64_t n_head_kv    = hparams.n_head_kv(il);
+                    const int64_t n_embd_head  = hparams.n_embd_head_k(il);
+                    const int64_t n_embd_k_gqa = n_embd_head * n_head_kv;
+                    ggml_tensor * src_k2 = ggml_reshape_2d(ctx0, slot_k_cur[lt.src_slot], n_embd_k_gqa, n_tokens);
+                    ggml_tensor * src_v2 = ggml_reshape_2d(ctx0, slot_v_cur[lt.src_slot], n_embd_k_gqa, n_tokens);
+                    ggml_tensor * k_hat  = ggml_add(ctx0, src_k2, ggml_add(ctx0, ggml_mul_mat(ctx0, lt.wk, h_p), lt.bk));
+                    ggml_tensor * v_hat  = ggml_add(ctx0, src_v2, ggml_add(ctx0, ggml_mul_mat(ctx0, lt.wv, h_p), lt.bv));
+                    ggml_tensor * k_3d   = clip(ggml_reshape_3d(ctx0, k_hat, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
+                    ggml_tensor * v_3d   = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, v_hat, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+                    ggml_tensor * qsa_k  = (has_qsa && inp_qsa != nullptr)
+                        ? ggml_add(ctx0, ggml_mul_mat(ctx0, lt.wqsa, h_p), lt.bqsa)
+                        : nullptr;
+                    store_kv_only(k_3d, v_3d, il, qsa_k, inp_qsa);
+                } else {
+                    // SWA slot: copy latest executed pass SWA KV (fully refreshed by final exact 48L prompt chunk!)
+                    const int src_il = exec_passes == 1u ? ip : (m.n_phys + (ip - start));
+                    store_kv_only(slot_k_cur[src_il], slot_v_cur[src_il], il, nullptr, nullptr);
+                }
+            }
+        }
+        pred_biased = nullptr;
     }
 
     for (int il = end; il < m.n_phys; ++il) {

@@ -2673,6 +2673,16 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * w_head_scaled = nullptr; // F32 [h_idx], pre-divided by sqrt(d_idx)
     };
 
+    struct llkv_target {
+        int32_t       src_slot = 0; // source cache slot (e.g. 11, 17 for 24L; 29, 35 for 36L)
+        ggml_tensor * wk       = nullptr; // F16 [hidden, kv_dim]
+        ggml_tensor * bk       = nullptr; // F16 [kv_dim]
+        ggml_tensor * wv       = nullptr; // F16 [hidden, kv_dim]
+        ggml_tensor * bv       = nullptr; // F16 [kv_dim]
+        ggml_tensor * wqsa     = nullptr; // F16 [hidden, qsa_dim]
+        ggml_tensor * bqsa     = nullptr; // F16 [qsa_dim]
+    };
+
     class llm_graph_input_qsa;
 
     struct graph : public llm_graph_context {
@@ -2707,7 +2717,11 @@ struct llama_model_inkling2 : public llama_model_base {
                 int32_t k_override = 0,
                 const qsa_layer * qsa_l = nullptr,
                 llm_graph_input_qsa * inp_qsa = nullptr,
-                int32_t qsa_budget = 0);
+                int32_t qsa_budget = 0,
+                ggml_tensor ** out_k_cur = nullptr,
+                ggml_tensor ** out_v_cur = nullptr);
+        void store_kv_only(ggml_tensor * k_cur, ggml_tensor * v_cur, int il,
+                ggml_tensor * qsa_k_raw = nullptr, llm_graph_input_qsa * inp_qsa = nullptr);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
         llm_graph_input_qsa * build_inp_qsa(int32_t qsa_sink, int32_t qsa_local);
         ggml_tensor * build_qsa_mask(ggml_tensor * feat, const qsa_layer & qsa_l, llm_graph_input_qsa * inp_qsa, int32_t qsa_budget, int il);
@@ -2766,6 +2780,18 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     int32_t                     qsa_budget = 2048; // INKLING_QSA_BUDGET
     int32_t                     qsa_local  = 256;  // INKLING_QSA_LOCAL
     int32_t                     qsa_sink   = 16;   // INKLING_QSA_SINK
+
+    // optional Coda-preserving 24/48L or 36/48L LLKV+QSA projector loaded from INKLING_LLKV_PATH (LLK1 binary, ~5-9 MiB)
+    int32_t                     llkv_mode       = 0;   // 24 or 36 (0 = disabled)
+    int32_t                     llkv_min_tokens = 256; // INKLING_LLKV_MIN_TOKENS (only applied on intermediate prefill chunks n_outputs==0)
+    int32_t                     llkv_hidden     = 0;
+    ggml_tensor *               llkv_fc1_w      = nullptr;
+    ggml_tensor *               llkv_fc1_b      = nullptr;
+    ggml_tensor *               llkv_fc2_w      = nullptr;
+    ggml_tensor *               llkv_fc2_b      = nullptr;
+    std::map<int, llkv_target>  llkv_targets;   // keyed by cache slot il (29, 35, 41, 47)
+    ggml_context_ptr            llkv_ctx;
+    ggml_backend_buffer_ptr     llkv_buf;
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);

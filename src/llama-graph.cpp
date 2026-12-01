@@ -2486,10 +2486,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // CED-MoE (arXiv:2611.34983): optional native-coefficient deferral without renormalization.
+    // INKLING_CED_NATIVE_K=N computes top-N native normalized weights first, then truncates to n_expert_used
+    // (or to the prefix-relative threshold ceiling when INKLING_CED_THETA > 0) WITHOUT renormalizing retained weights!
+    static const int64_t ced_native_k = []() -> int64_t {
+        const char * e = std::getenv("INKLING_CED_NATIVE_K");
+        return e ? std::atoll(e) : 0;
+    }();
+    static const float ced_theta = []() -> float {
+        const char * e = std::getenv("INKLING_CED_THETA");
+        return e ? std::strtof(e, nullptr) : 0.0f;
+    }();
+    const bool use_ced = (selected_experts_in == nullptr) &&
+                         (ced_native_k > 0) &&
+                         (ced_native_k <= n_expert) &&
+                         ((ced_native_k > n_expert_used) || (ced_theta > 0.0f && ced_theta < 0.99f));
+    // Protect prefill reading accuracy: dynamic CED deferral (m can drop to 1-2) applies to decode
+    // (1 token/seq, including batched multi-slot decode where n_tokens <= ubatch.n_seqs) by default;
+    // during prefill (n_tokens > ubatch.n_seqs) we keep non-renormalized fixed n_expert_used (e.g. K=3) unless INKLING_CED_PREFILL=1.
+    static const bool ced_on_prefill = []() -> bool {
+        const char * e = std::getenv("INKLING_CED_PREFILL");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool is_decode_batch = (n_tokens <= (int64_t) ubatch.n_seqs);
+    const bool use_ced_dyn = use_ced && (ced_theta > 0.0f && ced_theta < 0.99f) && (is_decode_batch || ced_on_prefill);
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
+    int64_t k_sel = use_ced ? std::max<int64_t>(ced_native_k, n_expert_used) : n_expert_used;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, k_sel); // [k_sel, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
     cb(selected_experts, "ffn_moe_topk", il);
@@ -2503,19 +2529,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, k_sel, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
+    ggml_tensor * ced_raw_p_2d = nullptr;
+    if (use_ced_dyn) {
+        // Preserve pre-normalization selected probabilities p_1..p_{k_sel} for prefix-relative score s_j = p_j / sum_{i<=j} p_i
+        ced_raw_p_2d = ggml_reshape_2d(ctx0, weights, k_sel, n_tokens);
+    }
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        weights = ggml_reshape_2d(ctx0, weights, k_sel, n_tokens);
+        weights = ggml_soft_max(ctx0, weights); // [k_sel, n_tokens]
+        weights = ggml_reshape_3d(ctx0, weights, 1, k_sel, n_tokens);
         cb(weights, "ffn_moe_weights_softmax", il);
     }
 
     if (norm_w) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+        weights = ggml_reshape_2d(ctx0, weights, k_sel, n_tokens);
 
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
@@ -2531,10 +2562,46 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
-        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+        weights = ggml_div(ctx0, weights, weights_sum); // [k_sel, n_tokens]
         cb(weights, "ffn_moe_weights_norm", il);
 
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        weights = ggml_reshape_3d(ctx0, weights, 1, k_sel, n_tokens);
+    }
+
+    if (use_ced) {
+        ggml_tensor * w_2d = ggml_reshape_2d(ctx0, weights, k_sel, n_tokens);
+        ggml_tensor * ced_keep = nullptr;
+        int64_t k_exec = n_expert_used;
+        if (use_ced_dyn && ced_raw_p_2d != nullptr) {
+            // CED-MoE Eqs. (5)-(8): s_j = p_j / (cumsum(p)_j + 1e-9); keep slot j iff s_i > theta for all 2 <= i <= j
+            ggml_tensor * p_cum    = ggml_cumsum(ctx0, ced_raw_p_2d);
+            ggml_tensor * p_safe   = ggml_scale_bias(ctx0, p_cum, 1.0f, 1e-9f);
+            ggml_tensor * s_score  = ggml_div(ctx0, ced_raw_p_2d, p_safe);
+            ggml_tensor * fail     = ggml_step(ctx0, ggml_scale_bias(ctx0, s_score, -1.0f, ced_theta)); // 1 if s < theta
+            ggml_tensor * cum_fail = ggml_cumsum(ctx0, fail);
+            ced_keep               = ggml_step(ctx0, ggml_scale_bias(ctx0, cum_fail, -1.0f, 0.5f));     // 1 while cum_fail == 0
+            w_2d = ggml_mul(ctx0, w_2d, ced_keep);
+            // Proposition 2.1 exact upper bound: m_{l,t}(theta) <= min(k_sel, max(1, ceil(1/theta) - 1))
+            const int64_t cap_k = std::clamp<int64_t>((int64_t) std::ceil(1.0 / (double) ced_theta - 1e-9) - 1, 1, k_sel);
+            k_exec = std::min<int64_t>(k_exec, cap_k);
+        }
+        k_exec = std::clamp<int64_t>(k_exec, 1, k_sel);
+        if (k_exec < k_sel) {
+            selected_experts = ggml_cont(ctx0, ggml_view_2d(ctx0, selected_experts, k_exec, n_tokens, selected_experts->nb[1], 0));
+            w_2d             = ggml_cont(ctx0, ggml_view_2d(ctx0, w_2d,             k_exec, n_tokens, w_2d->nb[1],             0));
+            if (ced_keep != nullptr) {
+                ced_keep = ggml_cont(ctx0, ggml_view_2d(ctx0, ced_keep, k_exec, n_tokens, ced_keep->nb[1], 0));
+            }
+            n_expert_used    = k_exec;
+        }
+        if (ced_keep != nullptr) {
+            // Mark deferred slots (keep == 0) with sentinel id = -1 for true 0-FLOPs / 0-SSD-byte skip across CUDA/Vulkan/Metal/CPU & MoE cache!
+            // keep == 1 -> id * 1 + (1 - 1) = id; keep == 0 -> id * 0 + (0 - 1) = -1
+            ggml_tensor * f_ids   = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            ggml_tensor * f_masked = ggml_add(ctx0, ggml_mul(ctx0, f_ids, ced_keep), ggml_scale_bias(ctx0, ced_keep, 1.0f, -1.0f));
+            selected_experts = ggml_cast(ctx0, f_masked, GGML_TYPE_I32);
+        }
+        weights = ggml_reshape_3d(ctx0, w_2d, 1, n_expert_used, n_tokens);
     }
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);

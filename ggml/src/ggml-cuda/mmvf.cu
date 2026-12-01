@@ -53,6 +53,19 @@ static __global__ void mul_mat_vec_f(
         sample_dst = ids ? 0                                                   : blockIdx.z;
     }
 
+    if (ids && channel_x < 0) {
+        if (tid == 0) {
+            float * dst_zero = dst + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+            if constexpr (is_multi_token_id) {
+                dst_zero += token_idx*stride_col_dst;
+            }
+            for (int j = 0; j < ncols_dst; ++j) {
+                dst_zero[j*stride_col_dst + row] = 0.0f;
+            }
+        }
+        return;
+    }
+
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
     const int sample_y    = sample_dst;
 

@@ -435,7 +435,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         int32_t k_override,
         const qsa_layer * qsa_l,
         llm_graph_input_qsa * inp_qsa,
-        int32_t qsa_budget) {
+        int32_t qsa_budget,
+        ggml_tensor ** out_k_cur,
+        ggml_tensor ** out_v_cur) {
     GGML_ASSERT(!messages == !loop);
 
     const auto & layer = model.layers[il];
@@ -512,6 +514,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
+
+        if (out_k_cur) { *out_k_cur = Kcur; }
+        if (out_v_cur) { *out_v_cur = Vcur; }
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
@@ -642,6 +647,37 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "l_out", il);
 
     return cur;
+}
+
+void llama_model_inkling2::graph::store_kv_only(
+        ggml_tensor * k_cur, ggml_tensor * v_cur, int il,
+        ggml_tensor * qsa_k_raw, llm_graph_input_qsa * inp_qsa) {
+    const bool is_swa = hparams.is_swa(il);
+    auto * inp_attn = inp->get_attn();
+
+    auto * k_rot = is_swa ? inp_attn->self_k_rot_swa[il] : inp_attn->self_k_rot[il];
+    auto * v_rot = is_swa ? inp_attn->self_v_rot_swa[il] : inp_attn->self_v_rot[il];
+    if (k_rot && k_cur) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+    }
+    if (v_rot && v_cur) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+    }
+
+    const auto * mctx_iswa = inp_attn->mctx;
+    const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    if (k_cur) {
+        const auto & k_idxs = is_swa ? inp_attn->get_k_idxs_swa() : inp_attn->get_k_idxs();
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    }
+    if (v_cur) {
+        const auto & v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+    if (qsa_k_raw != nullptr && inp_qsa != nullptr && inp_qsa->mctx_idx != nullptr) {
+        ggml_tensor * k_3d = ggml_reshape_3d(ctx0, qsa_k_raw, 128, 1, n_tokens);
+        ggml_build_forward_expand(gf, inp_qsa->mctx_idx->cpy_k(ctx0, k_3d, inp_attn->get_k_idxs(), il));
+    }
 }
 
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {

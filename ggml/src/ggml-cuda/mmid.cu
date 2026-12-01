@@ -29,7 +29,7 @@ static __device__ __forceinline__ void check_experts(
         mm_ids_helper_store * store, int & nex_prev, int & it_compact,
         const int expert, const int it, const int iex, const int expert_found) {
     if (increment_nex_prev) {
-        nex_prev += expert_found < expert;
+        nex_prev += (expert_found >= 0 && expert_found < expert);
     }
 
     if (write_to_store) {

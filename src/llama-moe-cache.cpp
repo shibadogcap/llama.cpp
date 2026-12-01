@@ -399,7 +399,9 @@ struct moe_cache_lru {
         }
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+            if (ids[i] < 0 || ids[i] >= n_expert) {
+                continue; // CED-deferred sentinel slot: zero SSD read, zero upload, zero cache eviction
+            }
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
                 uniq.push_back(ids[i]);
@@ -882,18 +884,18 @@ struct llama_moe_cache::impl {
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
                 }
-                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2] + 1);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 virt_slot_map[il] = l.slot_map;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
                 if (n_zero > 0) {
-                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2] + 1);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
                     virt_slot_map_cpu[il] = l.slot_map_cpu;
                     buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
-                    l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2] + 1);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
@@ -954,7 +956,8 @@ struct llama_moe_cache::impl {
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
-                        std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+                        std::fill(slots, slots + g.lru.n_expert, g.lru.empty);
+                        slots[g.lru.n_expert] = -1; // sentinel row for CED-deferred skipped slots
                         g.lru.slot_map[il] = slots;
                     }
                 }
@@ -1050,7 +1053,7 @@ struct llama_moe_cache::impl {
         const layer & l = layers[phys];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1] - 1) > groups[l.ig].n_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || virt_slot_map_cpu[il] != nullptr);
@@ -1377,6 +1380,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    // When dynamic CED deferral is active, map sentinel id = -1 -> row n_expert (where slot_map/cpu_map hold -1)
+    // so ggml_get_rows stays strictly in-bounds and plan() skips deferred experts with zero SSD/PCIe/eviction work!
+    static const bool ced_has_sentinel = []() -> bool {
+        const char * e = std::getenv("INKLING_CED_THETA");
+        return e && std::strtof(e, nullptr) > 0.0f;
+    }();
+    if (ced_has_sentinel) {
+        const int64_t n_exp = slot_map->ne[1] - 1;
+        ggml_tensor * f_ids  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
+        ggml_tensor * is_neg = ggml_step(ctx0, ggml_scale_bias(ctx0, f_ids, -1.0f, -0.5f)); // 1 iff id <= -1
+        ids = ggml_cast(ctx0, ggml_add(ctx0, f_ids, ggml_scale(ctx0, is_neg, (float) (n_exp + 1))), GGML_TYPE_I32);
+    }
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
