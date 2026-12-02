@@ -199,13 +199,19 @@ ggml_tensor * op_flash_or_std_attn(ggml_context * ctx, ggml_backend_t backend,
 
         if (!ggml_backend_dev_supports_op(dev, attn)) {
             // Stage 3: standard Attention (works on Intel UHD 630 Metal & every GGML backend!)
+            // Note: ggml-metal rejects CONT on quantized tensors (Q8_0->Q8_0), so dequantize V_fa via
+            // CPY (Q8_0->F32, fully strided & supported on all backends) before transpose+cont!
             ggml_tensor * kq = ggml_mul_mat(ctx, K_fa, Q_fa); // [n_kv, n_tokens, n_head, 1]
             ggml_prec_set_acc(kq, GGML_PREC_F32);
             kq = ggml_soft_max_ext(ctx, kq, dm, scale, 0.0f);
             ggml_soft_max_add_sinks(kq, zero_s);
-            ggml_tensor * V_f32 = (V_fa->type == GGML_TYPE_F32) ? V_fa : ggml_cast(ctx, ggml_cont(ctx, V_fa), GGML_TYPE_F32);
-            ggml_tensor * V_t   = ggml_cont(ctx, ggml_transpose(ctx, V_f32)); // [n_kv, head_dim, n_head_kv, 1]
-            ggml_tensor * kqv   = ggml_mul_mat(ctx, V_t, kq); // [head_dim, n_tokens, n_head, 1]
+            ggml_tensor * V_f32 = V_fa;
+            if (V_fa->type != GGML_TYPE_F32) {
+                ggml_tensor * v_dst = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, V_fa->ne[0], V_fa->ne[1], V_fa->ne[2], V_fa->ne[3]);
+                V_f32 = ggml_cpy(ctx, V_fa, v_dst);
+            }
+            ggml_tensor * V_t = ggml_cont(ctx, ggml_transpose(ctx, V_f32)); // [n_kv, head_dim, n_head_kv, 1]
+            ggml_tensor * kqv = ggml_mul_mat(ctx, V_t, kq); // [head_dim, n_tokens, n_head, 1]
             attn = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)); // [head_dim, n_head, n_tokens, 1]
         }
     }
