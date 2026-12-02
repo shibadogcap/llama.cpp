@@ -270,9 +270,20 @@ private:
     ggml_tensor * dev_qsa_pool_idxs_ = nullptr;
     ggml_tensor * dev_qsa_pool_mask_ = nullptr;
     ggml_tensor * dev_qsa_tail_idxs_ = nullptr;
+    ggml_tensor * dev_moe_ids_       = nullptr; // [k_decode, 1] I32 for prebuilt GPU Tier-1 MoE micrographs
+    ggml_tensor * dev_moe_wts_       = nullptr; // [1, k_decode, 1] F32
     MicroGraph dec_pre_mg_;
     MicroGraph dec_post_mg_;
     std::vector<MicroGraph> dec_attn_mgs_; // [48]
+    std::vector<MicroGraph> dec_moe_mgs_;  // [48] prebuilt zero-copy GPU Tier-1 MoE decode micrographs (Vulkan/Metal/non-CUDA GPU!)
+
+    // One-time host cache of constant MoE router weights [n_phys] (12 MiB total -> eliminates 24 MiB/tok & 288 D2H copies!)
+    std::vector<std::vector<uint8_t>> host_router_w_;
+    std::vector<std::vector<float>>   host_router_b_;
+    std::vector<uint8_t>              pf_host_gu_tmp_;
+    std::vector<uint8_t>              pf_host_dn_tmp_;
+    int32_t                           host_moe_ids_[8] = {};
+    float                             host_moe_wts_[8] = {};
 
     bool rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n_kv_s_view);
     void free_layered_decode_graphs();

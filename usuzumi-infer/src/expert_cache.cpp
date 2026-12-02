@@ -24,6 +24,16 @@ ThreeTierExpertCache::~ThreeTierExpertCache() {
     for (auto & th : workers_) {
         if (th.joinable()) th.join();
     }
+    if (gpu_t1_buf_)    { ggml_backend_buffer_free(gpu_t1_buf_); gpu_t1_buf_ = nullptr; }
+    if (gpu_t1_ctx_)    { ggml_free(gpu_t1_ctx_); gpu_t1_ctx_ = nullptr; }
+    if (gpu_warm_pool_) { portable_aligned_free(gpu_warm_pool_); gpu_warm_pool_ = nullptr; }
+    if (gpu_io_tmp_)    { portable_aligned_free(gpu_io_tmp_); gpu_io_tmp_ = nullptr; }
+    gpu_buckets_.clear();
+    gpu_warm_meta_.clear();
+    gpu_warm_map_.clear();
+    gpu_tier1_mode_ = false;
+    gpu_backend_ = nullptr;
+
     for (int b = 0; b < 2; ++b) {
         auto & bk = buckets_[b];
 #ifdef USUZUMI_USE_CUDA
@@ -259,12 +269,16 @@ int32_t ThreeTierExpertCache::alloc_slot_locked(std::vector<SlotMeta> & meta,
 void ThreeTierExpertCache::prefetch_async(int32_t phys_layer, int32_t expert_id) {
     if (expert_id < 0 || phys_layer < 0 || phys_layer >= model_->hp().n_phys) return;
     const uint64_t key = make_key(phys_layer, expert_id);
-    const int b = layer_bucket_[phys_layer];
-    auto & bk = buckets_[b];
 
     std::lock_guard<std::mutex> lk(io_mu_);
-    if (bk.t1_map.count(key)) return;
-    if (use_cuda_ && bk.t2_map.count(key)) return;
+    if (gpu_tier1_mode_) {
+        const auto & gb = gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]];
+        if (gb.t1_map.count(key) || gpu_warm_map_.count(key)) return;
+    } else {
+        const auto & bk = buckets_[layer_bucket_[phys_layer]];
+        if (bk.t1_map.count(key)) return;
+        if (use_cuda_ && bk.t2_map.count(key)) return;
+    }
     if (inflight_.count(key) || prefetch_q_.size() >= 64) return;
     inflight_.insert(key);
     prefetch_q_.push_back(key);
@@ -274,8 +288,11 @@ void ThreeTierExpertCache::prefetch_async(int32_t phys_layer, int32_t expert_id)
 
 bool ThreeTierExpertCache::is_in_tier1(int32_t phys_layer, int32_t expert_id) {
     if (expert_id < 0 || !model_ || phys_layer < 0 || phys_layer >= model_->hp().n_phys) return false;
-    auto & bk = buckets_[layer_bucket_[phys_layer]];
     std::lock_guard<std::mutex> lk(io_mu_);
+    if (gpu_tier1_mode_) {
+        return gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]].t1_map.count(make_key(phys_layer, expert_id)) > 0;
+    }
+    auto & bk = buckets_[layer_bucket_[phys_layer]];
     return bk.t1_map.count(make_key(phys_layer, expert_id)) > 0;
 }
 
@@ -291,6 +308,46 @@ void ThreeTierExpertCache::worker_loop() {
         }
         int32_t pl  = (int32_t)(key >> 32);
         int32_t eid = (int32_t)(key & 0xFFFFFFFFu);
+
+        if (gpu_tier1_mode_) {
+            int32_t slot = -1;
+            uint8_t * dst = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                const auto & gb = gpu_buckets_[(size_t) layer_gpu_bucket_[pl]];
+                if (gb.t1_map.count(key) || gpu_warm_map_.count(key) || gpu_warm_meta_.empty()) {
+                    inflight_.erase(key);
+                    io_done_cv_.notify_all();
+                    continue;
+                }
+                slot = alloc_slot_locked(gpu_warm_meta_, gpu_warm_map_, false);
+                if (slot < 0) {
+                    inflight_.erase(key);
+                    io_done_cv_.notify_all();
+                    continue;
+                }
+                dst = gpu_warm_pool_ + (size_t) slot * scratch_stride_;
+                gpu_warm_meta_[slot].key = key;
+                gpu_warm_meta_[slot].valid = false;
+                gpu_warm_meta_[slot].pin_cnt++;
+            }
+            bool ok = read_expert_from_disk(pl, eid, dst, scratch_down_offset_);
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                gpu_warm_meta_[slot].pin_cnt--;
+                if (ok) {
+                    gpu_warm_meta_[slot].key = key;
+                    gpu_warm_meta_[slot].last_use = tick_;
+                    gpu_warm_meta_[slot].score = 1;
+                    gpu_warm_meta_[slot].valid = true;
+                    gpu_warm_map_[key] = slot;
+                }
+                inflight_.erase(key);
+                io_done_cv_.notify_all();
+            }
+            continue;
+        }
+
         auto & bk = buckets_[layer_bucket_[pl]];
 
         // In CUDA mode prefetch fills Tier-2 Pinned RAM; in CPU mode prefetch fills Tier-1 fixed RAM directly (zero-copy)!
@@ -661,6 +718,331 @@ void ThreeTierExpertCache::resolve_experts_hybrid(int32_t phys_layer,
         for (int i = 0; i < n_pinned_t2; ++i) bk.t2_meta[pinned_t2[i]].pin_cnt--;
         for (int i = 0; i < n_pinned_t1; ++i) bk.t1_meta[pinned_t1[i]].pin_cnt--;
     }
+}
+
+bool ThreeTierExpertCache::init_gpu_tier1(const InklingModel * model,
+                                          ggml_backend_t backend,
+                                          int32_t tier1_mib,
+                                          int32_t io_threads,
+                                          bool drop_os_pagecache) {
+    model_ = model;
+    use_cuda_ = false;
+    gpu_tier1_mode_ = true;
+    gpu_backend_ = backend;
+    drop_os_pagecache_ = drop_os_pagecache;
+
+    const auto & hp = model_->hp();
+    layer_gpu_bucket_.assign((size_t) hp.n_phys, 0);
+    gpu_buckets_.clear();
+
+    // Group physical layers by EXACT (gate_up_type, down_type, n_ff) -> ZERO padding waste,
+    // 100% contiguous 3D GPU tensors compatible with ggml-vulkan & ggml-metal mul_mat_id!
+    std::vector<double> bucket_weight;
+    std::vector<int32_t> bucket_max_exps;
+    size_t max_gu = 0, max_dn = 0;
+    for (int i = 0; i < hp.n_phys; ++i) {
+        const auto & L = model_->layers[i];
+        const int64_t n_ff = hp.ff_exp(i);
+        const double vw = (i >= hp.core_start && i < hp.core_end) ? (double) hp.n_passes : 1.0;
+        const size_t gu_b = (size_t) L.gate_up_expert_bytes;
+        const size_t dn_b = (size_t) L.down_expert_bytes;
+        max_gu = std::max(max_gu, align256(gu_b));
+        max_dn = std::max(max_dn, align256(dn_b));
+
+        int found = -1;
+        for (int b = 0; b < (int) gpu_buckets_.size(); ++b) {
+            if (gpu_buckets_[b].gu_type == L.gate_up_loc.type &&
+                gpu_buckets_[b].dn_type == L.down_loc.type &&
+                gpu_buckets_[b].n_ff    == n_ff &&
+                gpu_buckets_[b].gu_bytes == gu_b &&
+                gpu_buckets_[b].dn_bytes == dn_b) {
+                found = b;
+                break;
+            }
+        }
+        if (found < 0) {
+            GpuBucket gb;
+            gb.gu_type  = L.gate_up_loc.type;
+            gb.dn_type  = L.down_loc.type;
+            gb.n_embd   = hp.n_embd;
+            gb.n_ff     = n_ff;
+            gb.gu_bytes = gu_b;
+            gb.dn_bytes = dn_b;
+            found = (int) gpu_buckets_.size();
+            gpu_buckets_.push_back(std::move(gb));
+            bucket_weight.push_back(0.0);
+            bucket_max_exps.push_back(0);
+        }
+        layer_gpu_bucket_[i] = found;
+        bucket_weight[found] += vw * (double)(gu_b + dn_b);
+        bucket_max_exps[found] += hp.n_expert;
+    }
+
+    scratch_down_offset_ = max_gu;
+    scratch_stride_      = align256(max_gu + max_dn);
+
+    const uint64_t budget_bytes = (uint64_t) std::max(64, tier1_mib) * 1024ull * 1024ull;
+    // Reserve small scratch tail per bucket inside the same budget
+    uint64_t scratch_reserve = 0;
+    for (const auto & gb : gpu_buckets_) {
+        scratch_reserve += (uint64_t) N_SCRATCH_SLOTS * (gb.gu_bytes + gb.dn_bytes);
+    }
+    const uint64_t t1_usable = (budget_bytes > scratch_reserve + 32ull * 1024 * 1024)
+        ? (budget_bytes - scratch_reserve)
+        : (budget_bytes / 2);
+
+    double total_w = 0.0;
+    for (double w : bucket_weight) total_w += w;
+    if (total_w <= 0.0) total_w = 1.0;
+
+    // Distribute Tier-1 GPU slots across exact-type buckets (cap each bucket <= 960 so Metal mul_mm_id <= 1024 holds!)
+    const int nb = (int) gpu_buckets_.size();
+    int32_t total_t1_slots = 0;
+    uint64_t total_gpu_bytes = 0;
+    for (int b = 0; b < nb; ++b) {
+        auto & gb = gpu_buckets_[b];
+        const size_t exp_bytes = gb.gu_bytes + gb.dn_bytes;
+        uint64_t share_bytes = (uint64_t)((double) t1_usable * (bucket_weight[b] / total_w));
+        int32_t cap = std::min<int32_t>(bucket_max_exps[b], 960);
+        gb.n_t1 = std::clamp<int32_t>((int32_t)(share_bytes / exp_bytes), 8, cap);
+        gb.n_total = gb.n_t1 + N_SCRATCH_SLOTS;
+        gb.t1_meta.resize((size_t) gb.n_t1);
+        gb.t1_map.reserve((size_t) gb.n_t1 * 2 + 16);
+        total_t1_slots += gb.n_t1;
+        total_gpu_bytes += (uint64_t) gb.n_total * exp_bytes;
+    }
+
+    // Allocate all contiguous 3D GPU Tier-1 pool tensors in ONE portable ggml_backend_buffer_t!
+    const size_t ctx_sz = ggml_tensor_overhead() * ((size_t) nb * 4 + 16);
+    gpu_t1_ctx_ = ggml_init({ ctx_sz, nullptr, true });
+    if (!gpu_t1_ctx_) return false;
+    for (int b = 0; b < nb; ++b) {
+        auto & gb = gpu_buckets_[b];
+        gb.gu_tensor = ggml_new_tensor_3d(gpu_t1_ctx_, gb.gu_type, gb.n_embd, 2 * gb.n_ff, gb.n_total);
+        gb.dn_tensor = ggml_new_tensor_3d(gpu_t1_ctx_, gb.dn_type, gb.n_ff, gb.n_embd, gb.n_total);
+        ggml_format_name(gb.gu_tensor, "gpu_t1_gu_b%d", b);
+        ggml_format_name(gb.dn_tensor, "gpu_t1_dn_b%d", b);
+    }
+    gpu_t1_buf_ = ggml_backend_alloc_ctx_tensors(gpu_t1_ctx_, gpu_backend_);
+    if (!gpu_t1_buf_) {
+        std::fprintf(stderr, "[expert-cache] failed to allocate Portable GPU Tier-1 pool (%.1f MiB on %s)\n",
+            (double) total_gpu_bytes / (1024.0 * 1024.0), ggml_backend_name(gpu_backend_));
+        return false;
+    }
+
+    // Compact shared Host Warm Pool (64 slots ~= 215 MiB) for 4-worker async NVMe prefetch + 1 sync temp slot
+    gpu_warm_n_ = 64;
+    gpu_warm_pool_ = static_cast<uint8_t *>(portable_aligned_alloc(256, (size_t) gpu_warm_n_ * scratch_stride_));
+    gpu_io_tmp_    = static_cast<uint8_t *>(portable_aligned_alloc(256, scratch_stride_));
+    if (!gpu_warm_pool_ || !gpu_io_tmp_) return false;
+    gpu_warm_meta_.resize((size_t) gpu_warm_n_);
+    gpu_warm_map_.reserve((size_t) gpu_warm_n_ * 2 + 16);
+
+    stop_workers_.store(false);
+    int nw = std::clamp(io_threads, 1, 8);
+    workers_.reserve((size_t) nw);
+    for (int i = 0; i < nw; ++i) {
+        workers_.emplace_back(&ThreeTierExpertCache::worker_loop, this);
+    }
+
+    std::printf("[expert-cache] Portable-GPU-ZeroCopy Tier-1 Ready (%s) | %d exact-type buckets | Total T1=%d slots (%.1f MiB GPU, 0B pad) | Warm=%d slots (%.1f MiB RAM) | NVMe=%d workers (drop_pagecache=%s)\n",
+        ggml_backend_name(gpu_backend_), nb, total_t1_slots,
+        (double) total_gpu_bytes / (1024.0 * 1024.0),
+        gpu_warm_n_, (double)((size_t) gpu_warm_n_ * scratch_stride_) / (1024.0 * 1024.0),
+        nw, drop_os_pagecache_ ? "ON" : "OFF");
+    return true;
+}
+
+void ThreeTierExpertCache::resolve_gpu_slots(int32_t phys_layer,
+                                             const int32_t * expert_ids,
+                                             int32_t k_exec,
+                                             int32_t * out_slots,
+                                             bool allow_evict_promote) {
+    auto & gb = gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]];
+    int32_t scratch_used = 0;
+    int32_t pinned_t1[N_SCRATCH_SLOTS], n_pinned_t1 = 0;
+    int32_t pinned_w[N_SCRATCH_SLOTS],  n_pinned_w  = 0;
+
+    for (int32_t k = 0; k < k_exec; ++k) {
+        const int32_t eid = expert_ids[k];
+        if (eid < 0) {
+            out_slots[k] = -1;
+            stats_.skipped_ced++;
+            continue;
+        }
+        stats_.total_lookups++;
+        if ((stats_.total_lookups & 8191ull) == 0) {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            for (auto & kv : global_freq_) kv.second = std::max<uint32_t>(1, kv.second >> 1);
+            for (auto & bkt : gpu_buckets_) {
+                for (auto & m : bkt.t1_meta) {
+                    if (m.valid && m.score > 1) m.score >>= 1;
+                }
+            }
+        }
+        const uint64_t key = make_key(phys_layer, eid);
+        uint32_t freq = ++global_freq_[key];
+        tick_++;
+
+        // 1) Fast path: GPU Tier-1 HIT -> ZERO bytes copied, ZERO GPU sync!
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            auto it = gb.t1_map.find(key);
+            if (it != gb.t1_map.end()) {
+                int32_t vslot = it->second;
+                gb.t1_meta[vslot].last_use = tick_;
+                gb.t1_meta[vslot].score = std::min<uint32_t>(gb.t1_meta[vslot].score + 1, 65535);
+                gb.t1_meta[vslot].pin_cnt++;
+                pinned_t1[n_pinned_t1++] = vslot;
+                stats_.tier1_vram_hits++;
+                out_slots[k] = vslot;
+                continue;
+            }
+        }
+
+        // 2) Miss: wait if async NVMe prefetch is already reading this expert into Warm RAM
+        int32_t wslot = -1;
+        {
+            std::unique_lock<std::mutex> lk(io_mu_);
+            if (inflight_.count(key)) {
+                io_done_cv_.wait(lk, [&]() { return !inflight_.count(key); });
+                if (gpu_warm_map_.count(key)) stats_.prefetch_useful++;
+            }
+            auto wit = gpu_warm_map_.find(key);
+            if (wit != gpu_warm_map_.end()) {
+                wslot = wit->second;
+                gpu_warm_meta_[wslot].last_use = tick_;
+                gpu_warm_meta_[wslot].score = std::min<uint32_t>(gpu_warm_meta_[wslot].score + 1, 65535);
+                gpu_warm_meta_[wslot].pin_cnt++;
+                pinned_w[n_pinned_w++] = wslot;
+                stats_.tier2_ram_hits++;
+            }
+        }
+
+        const uint8_t * host_src = nullptr;
+        if (wslot >= 0) {
+            host_src = gpu_warm_pool_ + (size_t) wslot * scratch_stride_;
+        } else {
+            stats_.tier3_nvme_hits++;
+            stats_.nvme_bytes_read += gb.gu_bytes + gb.dn_bytes;
+            read_expert_from_disk(phys_layer, eid, gpu_io_tmp_, scratch_down_offset_);
+            host_src = gpu_io_tmp_;
+        }
+
+        // 3) Choose destination GPU slot: promote into Tier-1 [0..n_t1-1] or use scratch tail [n_t1..n_t1+7]
+        int32_t vslot = -1;
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            const bool has_free = (int32_t) gb.t1_map.size() < gb.n_t1;
+            const bool promote  = (gb.n_t1 > 0) && (has_free || (allow_evict_promote && freq >= 2));
+            if (promote) {
+                vslot = alloc_slot_locked(gb.t1_meta, gb.t1_map, true);
+            }
+            if (vslot >= 0) {
+                gb.t1_meta[vslot].key = key;
+                gb.t1_meta[vslot].last_use = tick_;
+                gb.t1_meta[vslot].score = freq;
+                gb.t1_meta[vslot].valid = true;
+                gb.t1_meta[vslot].pin_cnt++;
+                pinned_t1[n_pinned_t1++] = vslot;
+                gb.t1_map[key] = vslot;
+            } else {
+                vslot = gb.n_t1 + (scratch_used++ % N_SCRATCH_SLOTS);
+            }
+        }
+
+        // Upload ONLY this missed expert directly into GPU Tier-1 slot (sync-safe for reusable host tmp!)
+        ggml_backend_tensor_set(gb.gu_tensor, host_src,                        (size_t) vslot * gb.gu_bytes, gb.gu_bytes);
+        ggml_backend_tensor_set(gb.dn_tensor, host_src + scratch_down_offset_, (size_t) vslot * gb.dn_bytes, gb.dn_bytes);
+        out_slots[k] = vslot;
+    }
+
+    if (n_pinned_t1 > 0 || n_pinned_w > 0) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        for (int i = 0; i < n_pinned_w;  ++i) gpu_warm_meta_[pinned_w[i]].pin_cnt--;
+        for (int i = 0; i < n_pinned_t1; ++i) gb.t1_meta[pinned_t1[i]].pin_cnt--;
+    }
+}
+
+int32_t ThreeTierExpertCache::lookup_gpu_slot(int32_t phys_layer, int32_t expert_id) {
+    if (!gpu_tier1_mode_ || expert_id < 0) return -1;
+    auto & gb = gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]];
+    const uint64_t key = make_key(phys_layer, expert_id);
+    std::lock_guard<std::mutex> lk(io_mu_);
+    auto it = gb.t1_map.find(key);
+    if (it == gb.t1_map.end()) return -1;
+    stats_.total_lookups++;
+    stats_.tier1_vram_hits++;
+    tick_++;
+    int32_t vslot = it->second;
+    gb.t1_meta[vslot].last_use = tick_;
+    gb.t1_meta[vslot].score = std::min<uint32_t>(gb.t1_meta[vslot].score + 1, 65535);
+    return vslot;
+}
+
+bool ThreeTierExpertCache::fetch_expert_to_host(int32_t phys_layer, int32_t expert_id,
+                                                uint8_t * dst_gu, uint8_t * dst_dn, bool fill_free_t1) {
+    if (!gpu_tier1_mode_ || expert_id < 0) return false;
+    auto & gb = gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]];
+    const uint64_t key = make_key(phys_layer, expert_id);
+    stats_.total_lookups++;
+    tick_++;
+
+    // Check Warm RAM prefetch pool first
+    int32_t wslot = -1;
+    {
+        std::unique_lock<std::mutex> lk(io_mu_);
+        if (inflight_.count(key)) {
+            io_done_cv_.wait(lk, [&]() { return !inflight_.count(key); });
+            if (gpu_warm_map_.count(key)) stats_.prefetch_useful++;
+        }
+        auto wit = gpu_warm_map_.find(key);
+        if (wit != gpu_warm_map_.end()) {
+            wslot = wit->second;
+            gpu_warm_meta_[wslot].pin_cnt++;
+            stats_.tier2_ram_hits++;
+        }
+    }
+
+    if (wslot >= 0) {
+        const uint8_t * src = gpu_warm_pool_ + (size_t) wslot * scratch_stride_;
+        std::memcpy(dst_gu, src, gb.gu_bytes);
+        std::memcpy(dst_dn, src + scratch_down_offset_, gb.dn_bytes);
+        std::lock_guard<std::mutex> lk(io_mu_);
+        gpu_warm_meta_[wslot].pin_cnt--;
+    } else {
+        stats_.tier3_nvme_hits++;
+        stats_.nvme_bytes_read += gb.gu_bytes + gb.dn_bytes;
+        const auto & L = model_->layers[phys_layer];
+        const uint64_t gu_off = L.gate_up_loc.file_offset + (uint64_t) expert_id * L.gate_up_expert_bytes;
+        const uint64_t dn_off = L.down_loc.file_offset    + (uint64_t) expert_id * L.down_expert_bytes;
+        if (!model_->pread_exact(dst_gu, (size_t) L.gate_up_expert_bytes, gu_off, drop_os_pagecache_)) return false;
+        if (!model_->pread_exact(dst_dn, (size_t) L.down_expert_bytes,    dn_off, drop_os_pagecache_)) return false;
+    }
+
+    // Cold-start warmup: if GPU Tier-1 bucket still has FREE slots (0 evictions!), seed it now
+    // so Decode token #1 immediately starts with ~95% GPU Tier-1 hit rate!
+    if (fill_free_t1) {
+        int32_t vslot = -1;
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            if ((int32_t) gb.t1_map.size() < gb.n_t1 && !gb.t1_map.count(key)) {
+                vslot = alloc_slot_locked(gb.t1_meta, gb.t1_map, false);
+                if (vslot >= 0) {
+                    gb.t1_meta[vslot].key = key;
+                    gb.t1_meta[vslot].last_use = tick_;
+                    gb.t1_meta[vslot].score = 1;
+                    gb.t1_meta[vslot].valid = true;
+                    gb.t1_map[key] = vslot;
+                }
+            }
+        }
+        if (vslot >= 0) {
+            ggml_backend_tensor_set(gb.gu_tensor, dst_gu, (size_t) vslot * gb.gu_bytes, gb.gu_bytes);
+            ggml_backend_tensor_set(gb.dn_tensor, dst_dn, (size_t) vslot * gb.dn_bytes, gb.dn_bytes);
+        }
+    }
+    return true;
 }
 
 void ThreeTierExpertCache::reset_stats() {

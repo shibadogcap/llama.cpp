@@ -55,6 +55,39 @@ public:
               int32_t io_threads = 4,
               bool drop_os_pagecache = false);
 
+    // Portable Exact-Type GPU Tier-1 Cache (for Vulkan / Metal / non-CUDA GPU backends!):
+    // Allocates contiguous 3D GPU tensors (0 padding bytes!) grouped by exact (gate_up_type, down_type, n_ff),
+    // so Tier-1 hits execute directly via ggml_mul_mat_id with ZERO host->GPU expert copy and ZERO graph rebuilds!
+    bool init_gpu_tier1(const InklingModel * model,
+                        ggml_backend_t backend,
+                        int32_t tier1_mib,
+                        int32_t io_threads = 4,
+                        bool drop_os_pagecache = false);
+
+    bool is_gpu_tier1() const { return gpu_tier1_mode_; }
+    ggml_tensor * gpu_gu_tensor(int32_t phys_layer) const {
+        return gpu_tier1_mode_ ? gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]].gu_tensor : nullptr;
+    }
+    ggml_tensor * gpu_dn_tensor(int32_t phys_layer) const {
+        return gpu_tier1_mode_ ? gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]].dn_tensor : nullptr;
+    }
+
+    // Resolve k_exec experts to GPU Tier-1 slot indices [0..n_t1+7] (or -1 if expert_ids[k] < 0).
+    // Tier-1 hits return slot index immediately with ZERO bytes copied!
+    void resolve_gpu_slots(int32_t phys_layer,
+                           const int32_t * expert_ids,
+                           int32_t k_exec,
+                           int32_t * out_slots,
+                           bool allow_evict_promote = true);
+
+    // Fast non-allocating GPU Tier-1 hit check for zero-copy Prefill (returns slot [0..n_t1-1] or -1 on miss)
+    int32_t lookup_gpu_slot(int32_t phys_layer, int32_t expert_id);
+
+    // Fetch a single missed expert into caller's host buffers (using async prefetch Warm RAM if available, else pread).
+    // If fill_free_t1 && bucket still has free Tier-1 GPU slots (cold warmup), also populates one free GPU slot!
+    bool fetch_expert_to_host(int32_t phys_layer, int32_t expert_id,
+                              uint8_t * dst_gu, uint8_t * dst_dn, bool fill_free_t1 = true);
+
     // Non-blocking hint: asynchronously prefetch (phys_layer, expert_id)
     void prefetch_async(int32_t phys_layer, int32_t expert_id);
 
@@ -85,7 +118,14 @@ public:
     const CacheStats & stats() const { return stats_; }
     void print_stats() const;
 
-    int32_t total_tier1_slots() const { return buckets_[0].n_t1 + buckets_[1].n_t1; }
+    int32_t total_tier1_slots() const {
+        if (gpu_tier1_mode_) {
+            int32_t tot = 0;
+            for (const auto & gb : gpu_buckets_) tot += gb.n_t1;
+            return tot;
+        }
+        return buckets_[0].n_t1 + buckets_[1].n_t1;
+    }
     int32_t total_tier2_slots() const { return buckets_[0].n_t2 + buckets_[1].n_t2; }
 
 private:
@@ -133,6 +173,35 @@ private:
     size_t    scratch_down_offset_ = 0;
     size_t    scratch_stride_      = 0;
     uint8_t * t1_scratch_          = nullptr;
+
+    // Portable Exact-Type GPU Tier-1 Cache state (Vulkan / Metal / non-CUDA GPU)
+    struct GpuBucket {
+        ggml_type gu_type  = GGML_TYPE_COUNT;
+        ggml_type dn_type  = GGML_TYPE_COUNT;
+        int64_t   n_embd   = 0;
+        int64_t   n_ff     = 0;
+        size_t    gu_bytes = 0;
+        size_t    dn_bytes = 0;
+        int32_t   n_t1     = 0;
+        int32_t   n_total  = 0; // n_t1 + N_SCRATCH_SLOTS
+        ggml_tensor * gu_tensor = nullptr;
+        ggml_tensor * dn_tensor = nullptr;
+        std::vector<SlotMeta> t1_meta;
+        std::unordered_map<uint64_t, int32_t> t1_map;
+    };
+    bool gpu_tier1_mode_ = false;
+    ggml_backend_t gpu_backend_ = nullptr;
+    ggml_context * gpu_t1_ctx_ = nullptr;
+    ggml_backend_buffer_t gpu_t1_buf_ = nullptr;
+    std::vector<int32_t> layer_gpu_bucket_;
+    std::vector<GpuBucket> gpu_buckets_;
+
+    // Small shared Host Warm Pool for async NVMe prefetch workers in GPU Tier-1 mode (~160 MiB)
+    int32_t   gpu_warm_n_ = 0;
+    uint8_t * gpu_warm_pool_ = nullptr;
+    std::vector<SlotMeta> gpu_warm_meta_;
+    std::unordered_map<uint64_t, int32_t> gpu_warm_map_;
+    uint8_t * gpu_io_tmp_ = nullptr; // single reusable staging slot (~3.5 MiB) for sync NVMe miss reads
 
     std::unordered_map<uint64_t, uint32_t> global_freq_;
     uint64_t tick_ = 0;
