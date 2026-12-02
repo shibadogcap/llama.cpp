@@ -724,7 +724,8 @@ bool ThreeTierExpertCache::init_gpu_tier1(const InklingModel * model,
                                           ggml_backend_t backend,
                                           int32_t tier1_mib,
                                           int32_t io_threads,
-                                          bool drop_os_pagecache) {
+                                          bool drop_os_pagecache,
+                                          bool uma_mode) {
     model_ = model;
     use_cuda_ = false;
     gpu_tier1_mode_ = true;
@@ -830,8 +831,8 @@ bool ThreeTierExpertCache::init_gpu_tier1(const InklingModel * model,
         return false;
     }
 
-    // Compact shared Host Warm Pool (64 slots ~= 215 MiB) for 4-worker async NVMe prefetch + 1 sync temp slot
-    gpu_warm_n_ = 64;
+    // Compact shared Host Warm Pool for 4-worker async NVMe prefetch (smaller on UMA to keep Peak RSS lean!)
+    gpu_warm_n_ = uma_mode ? 24 : 64;
     gpu_warm_pool_ = static_cast<uint8_t *>(portable_aligned_alloc(256, (size_t) gpu_warm_n_ * scratch_stride_));
     gpu_io_tmp_    = static_cast<uint8_t *>(portable_aligned_alloc(256, scratch_stride_));
     if (!gpu_warm_pool_ || !gpu_io_tmp_) return false;

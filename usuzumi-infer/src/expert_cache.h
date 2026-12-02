@@ -62,7 +62,8 @@ public:
                         ggml_backend_t backend,
                         int32_t tier1_mib,
                         int32_t io_threads = 4,
-                        bool drop_os_pagecache = false);
+                        bool drop_os_pagecache = false,
+                        bool uma_mode = false);
 
     bool is_gpu_tier1() const { return gpu_tier1_mode_; }
     ggml_tensor * gpu_gu_tensor(int32_t phys_layer) const {

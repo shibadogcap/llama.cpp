@@ -57,7 +57,7 @@ struct EngineConfig {
     int32_t     qsa_budget  = 4096;
     int32_t     qsa_local   = 512;
     int32_t     qsa_sink    = 64;
-    int32_t     qsa_min_ctx = 0; // 0 = auto crossover (max(qsa_budget*8, 32768)) so <=16K stays fast Dense!
+    int32_t     qsa_min_ctx = 0; // 0 = auto crossover (65536, >=64K where QSA cleanly beats Dense even on 72 GB/s iGPUs!)
 
     bool    profile_ops     = false;
 };

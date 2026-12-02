@@ -453,7 +453,7 @@ bool InklingEngine::init(const std::string & model_path, const EngineConfig & cf
             if (!using_cuda_ops_ && backend_main_ != backend_cpu_) {
                 // Portable Zero-Copy GPU Tier-1 Cache (Vulkan / Metal / non-CUDA GPU!)
                 if (!expert_cache_.init_gpu_tier1(&model_, backend_main_, cfg_.vram_cache_mib,
-                                                  cfg_.io_threads, cfg_.drop_os_pagecache)) {
+                                                  cfg_.io_threads, cfg_.drop_os_pagecache, cfg_.uma_mode)) {
                     return false;
                 }
                 // Cache constant MoE router weights on host ONCE (12 MiB total) -> eliminates 24 MiB/tok D2H copies!
@@ -969,9 +969,10 @@ void InklingEngine::fill_qsa_host_inputs(int32_t n_tokens, int32_t n_kv_f_view,
         for (int32_t g = 0; g < sink_g; ++g) row[g] = f16_boost;
         for (int32_t g = sink_g; g < std::max(sink_g, loc_g); ++g) row[g] = f16_zero;
         for (int32_t g = std::max(sink_g, loc_g); g < g_end; ++g) row[g] = f16_boost;
+        const int32_t dummy_cell = (qpos < n_kv_f_view - 1) ? (n_kv_f_view - 1) : qpos;
         for (int32_t m = 0; m < kpool; ++m) {
             const int32_t rm = group * kpool + m;
-            tail_idxs[(size_t) i * kpool + m] = (rm <= qpos) ? rm : qpos;
+            tail_idxs[(size_t) i * kpool + m] = (rm <= qpos) ? rm : dummy_cell;
         }
     }
 }
@@ -992,7 +993,7 @@ ggml_tensor * InklingEngine::build_qsa_mask(ggml_context * ctx, ggml_cgraph * gf
 
     // Only sparsify once cached context exceeds the QSA crossover threshold (0 = auto: max(budget*8, 32768))
     // Below crossover (e.g. <=16K on 72 GB/s iGPUs), dense Q8_0 KV scan is faster than indexer+gather overhead!
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
     if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return nullptr;
 
     const int64_t n_pool = pool_idxs->ne[1];
@@ -1046,7 +1047,7 @@ bool InklingEngine::build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf,
     ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, 1]
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
 
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
     if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return false;
 
     const int64_t n_pool = pool_idxs->ne[1];
@@ -1165,7 +1166,7 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
     cg.inp_qsa_pool_idxs = nullptr;
     cg.inp_qsa_pool_mask = nullptr;
     cg.inp_qsa_tail_idxs = nullptr;
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
     if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
         const int32_t n_pool = n_kv_f_view / 4;
         cg.inp_qsa_pool_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
@@ -1174,6 +1175,9 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
         ggml_set_input(cg.inp_qsa_pool_idxs);
         ggml_set_input(cg.inp_qsa_pool_mask);
         ggml_set_input(cg.inp_qsa_tail_idxs);
+        std::fprintf(stderr, "[usuzumi-infer] QSA active (phase0, mode=%s, n_tok=%d, n_kv=%d, n_pool=%d, budget=%d)\n",
+            (n_tokens == 1 && !qsa_pk_cache_.empty()) ? "compact-gather" : "mask-prepool",
+            n_tokens, n_kv_f_view, n_pool, cfg_.qsa_budget);
     }
 
     // Token embedding + tok_norm (important: raw vision embeddings bypass tok_norm, matching inkling2.cpp:284!)
@@ -1201,10 +1205,19 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
         const int64_t n_embd_kv   = head_dim * n_head_kv;
         const int32_t n_kv_view   = is_swa ? n_kv_s_view : n_kv_f_view;
 
+        // Transpose messages [4, n_embd, n_tokens] -> [n_embd, 4, n_tokens] ONCE per layer so all 4
+        // controller slices are contiguous zero-copy views (-108 CONT dispatches/tok on Vulkan/Metal/CPU!)
+        ggml_tensor * msg_t = nullptr;
+        if (messages) {
+            msg_t = ggml_cont(ctx, ggml_permute(ctx, messages, 1, 0, 2, 3)); // [n_embd, 4, n_tokens]
+        }
         auto get_msg = [&](int ctrl) {
+            if (n_tokens == 1) {
+                return ggml_view_2d(ctx, msg_t, n_embd, 1, msg_t->nb[1], (size_t) ctrl * msg_t->nb[1]);
+            }
             return ggml_reshape_2d(ctx, ggml_cont(ctx,
-                ggml_view_3d(ctx, messages, 1, n_embd, n_tokens,
-                             messages->nb[1], messages->nb[2], ctrl * messages->nb[0])),
+                ggml_view_3d(ctx, msg_t, n_embd, 1, n_tokens,
+                             msg_t->nb[1], msg_t->nb[2], (size_t) ctrl * msg_t->nb[1])),
                 n_embd, n_tokens);
         };
 
@@ -1212,12 +1225,26 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
         ggml_tensor * inputs[3] = {h, h, h};
 
         if (L.attn_res_query) {
-            ggml_tensor * mixed = mc.mix(blocks, h, L.attn_res_query);
-            for (int j = 0; j < 3; ++j) {
-                inputs[j] = ggml_reshape_2d(ctx, ggml_cont(ctx,
-                    ggml_view_3d(ctx, mixed, 1, n_embd, n_tokens,
-                                 mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j) * mixed->nb[0])),
+            ggml_tensor * mixed = mc.mix(blocks, h, L.attn_res_query); // [n_q, n_embd, n_tokens]
+            if (is_swa) {
+                // SWA layers share slice 0 across Q/K/V -> 1 CONT instead of 3 (-72 CONT/tok!)
+                ggml_tensor * m0 = ggml_reshape_2d(ctx, ggml_cont(ctx,
+                    ggml_view_3d(ctx, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], 0)),
                     n_embd, n_tokens);
+                inputs[0] = inputs[1] = inputs[2] = m0;
+            } else if (n_tokens == 1) {
+                // Full-Attn decode: 1 transpose CONT [n_embd, 3, 1] -> 3 zero-copy contiguous views (-24 CONT/tok!)
+                ggml_tensor * mt = ggml_cont(ctx, ggml_permute(ctx, mixed, 1, 0, 2, 3)); // [n_embd, 3, 1]
+                for (int j = 0; j < 3; ++j) {
+                    inputs[j] = ggml_view_2d(ctx, mt, n_embd, 1, mt->nb[1], (size_t) j * mt->nb[1]);
+                }
+            } else {
+                for (int j = 0; j < 3; ++j) {
+                    inputs[j] = ggml_reshape_2d(ctx, ggml_cont(ctx,
+                        ggml_view_3d(ctx, mixed, 1, n_embd, n_tokens,
+                                     mixed->nb[1], mixed->nb[2], j * mixed->nb[0])),
+                        n_embd, n_tokens);
+                }
             }
         }
 
@@ -1342,16 +1369,26 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
 
             ggml_tensor * zero_s = ggml_view_1d(ctx, zero_sinks_t_, n_head, 0);
 
-            ggml_tensor * qsa_mask = (!is_swa && qsa_feat)
-                ? build_qsa_mask(ctx, gf, il, n_tokens, n_kv_f_view, qsa_feat, cg.inp_k_idx_f, cg.inp_mask_f,
-                                 cg.inp_qsa_pool_idxs, cg.inp_qsa_pool_mask, cg.inp_qsa_tail_idxs)
-                : nullptr;
-            ggml_tensor * kq_mask = qsa_mask ? qsa_mask : (is_swa ? cg.inp_mask_s : cg.inp_mask_f);
-            ggml_tensor * rel_idx = is_swa ? cg.inp_rel_s  : cg.inp_rel_f;
-
-            ggml_tensor * attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, K_fa, V_fa, kq_mask,
-                                                      table, rel_idx, zero_s, head_dim, n_head, n_tokens,
-                                                      qsa_mask ? cfg_.qsa_budget : 0);
+            ggml_tensor * attn = nullptr;
+            QsaCompactAttn qca;
+            if (!is_swa && qsa_feat && n_tokens == 1 && !qsa_pk_cache_.empty() &&
+                build_qsa_compact_attn(ctx, gf, il, n_kv_f_view, head_dim, n_head_kv,
+                                       qsa_feat, cg.inp_k_idx_f, cg.inp_mask_f, cg.inp_rel_f,
+                                       cg.inp_qsa_pool_idxs, cg.inp_qsa_pool_mask, cg.inp_qsa_tail_idxs, qca)) {
+                attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, qca.K_fa, qca.V_fa, qca.mask_c,
+                                            table, qca.rel_c, zero_s, head_dim, n_head, 1, 0);
+            } else {
+                const bool use_prepool = (n_tokens == 1 && !qsa_pk_cache_.empty());
+                ggml_tensor * qsa_mask = (!is_swa && qsa_feat)
+                    ? build_qsa_mask(ctx, gf, il, n_tokens, n_kv_f_view, qsa_feat, cg.inp_k_idx_f, cg.inp_mask_f,
+                                     cg.inp_qsa_pool_idxs, cg.inp_qsa_pool_mask, cg.inp_qsa_tail_idxs, use_prepool)
+                    : nullptr;
+                ggml_tensor * kq_mask = qsa_mask ? qsa_mask : (is_swa ? cg.inp_mask_s : cg.inp_mask_f);
+                ggml_tensor * rel_idx = is_swa ? cg.inp_rel_s  : cg.inp_rel_f;
+                attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, K_fa, V_fa, kq_mask,
+                                            table, rel_idx, zero_s, head_dim, n_head, n_tokens,
+                                            qsa_mask ? cfg_.qsa_budget : 0);
+            }
 
             attn = ggml_reshape_2d(ctx, attn, attn->ne[0] * attn->ne[1], attn->ne[2] * attn->ne[3]);
             attn = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate_pre));
@@ -1787,12 +1824,14 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
         dev_rel_s_   = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, n_kv_s_view, 1);
         dev_qsa_pool_idxs_ = dev_qsa_pool_mask_ = dev_qsa_tail_idxs_ = nullptr;
         dev_moe_ids_ = dev_moe_wts_ = nullptr;
-        const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+        const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
         if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
             const int32_t n_pool = n_kv_f_view / 4;
             dev_qsa_pool_idxs_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, 4, n_pool);
             dev_qsa_pool_mask_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_F16, n_pool, 1);
             dev_qsa_tail_idxs_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, 4, 1);
+            std::fprintf(stderr, "[usuzumi-infer] QSA active (layered, mode=compact-gather, n_kv=%d, n_pool=%d, budget=%d)\n",
+                n_kv_f_view, n_pool, cfg_.qsa_budget);
         }
         if (expert_cache_.is_gpu_tier1()) {
             const int32_t k_dec = std::clamp<int32_t>(cfg_.topk_decode, 1, hp.n_expert);
@@ -3102,7 +3141,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
             ggml_tensor * inp_qsa_pidx  = nullptr;
             ggml_tensor * inp_qsa_pmask = nullptr;
             ggml_tensor * inp_qsa_tidx  = nullptr;
-            const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+            const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
             if (!is_swa && !qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
                 const int32_t n_pool = n_kv_f_view / 4;
                 inp_qsa_pidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
@@ -3629,7 +3668,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     }
                 }
                 const int32_t n_miss = (int32_t) miss_exps.size();
-                const int32_t miss_chunk_cap = 64;
+                const int32_t miss_chunk_cap = cfg_.uma_mode ? 32 : 64;
                 const int32_t n_miss_chunks = (n_miss > 0) ? ((n_miss + miss_chunk_cap - 1) / miss_chunk_cap) : 0;
                 const int32_t total_passes = (n_hits > 0 ? 1 : 0) + n_miss_chunks;
 

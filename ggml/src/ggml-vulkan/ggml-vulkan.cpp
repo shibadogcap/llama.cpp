@@ -12672,9 +12672,14 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // Tournament path is only fast when wg_size >= 2*k (each pass cuts >=50% elements).
+    // Previously `log2f(k) + 1` allowed e.g. k=1023 with wg=1024 -> 1024->1023 (1/1024 reduction/pass,
+    // >1,000-2,000 sequential dispatches/layer = +493 ms/tok at 32K QSA!).
+    // Use 1-pass O(N) radix-select whenever available and k >= 128 or wg < 2*k.
+    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 2, ctx->device->subgroup_size_log2);
+    const bool prefer_radix = (ctx->device->pipeline_topk_radix_f32 != nullptr) &&
+        (k >= 128 || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr);
+    if (prefer_radix) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
