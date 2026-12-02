@@ -2690,12 +2690,9 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
 
                         for (int k = 0; k < k_exec; ++k) {
                             if (gu_arr.ptrs[k] && gu_arr.ids[k] >= 0) {
-                                local_ids[k] = n_act_dec;
-                                local_wts[k] = wts[k];
+                                local_ids[n_act_dec] = n_act_dec;
+                                local_wts[n_act_dec] = wts[k];
                                 ++n_act_dec;
-                            } else {
-                                local_ids[k] = -1;
-                                local_wts[k] = 0.0f;
                             }
                         }
                         const int64_t n_ff = hp.ff_exp(il);
@@ -2717,8 +2714,9 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                                 }
                             }
 
-                            ggml_tensor * inp_ids = ggml_new_tensor_2d(mctx, GGML_TYPE_I32, k_exec, 1);
-                            ggml_tensor * inp_wts = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, 1, k_exec, 1);
+                            // Compact [n_act_dec] ids (0..n_act_dec-1, ZERO -1 sentinels -> 0-FLOPs skip & Metal-safe!)
+                            ggml_tensor * inp_ids = ggml_new_tensor_2d(mctx, GGML_TYPE_I32, n_act_dec, 1);
+                            ggml_tensor * inp_wts = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, 1, n_act_dec, 1);
                             ggml_set_input(inp_ids);
                             ggml_set_input(inp_wts);
 
@@ -2733,7 +2731,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             }
                             ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id(mctx, w_dn, ggml_mul(mctx, act, up_t), inp_ids), inp_wts);
                             moe_sum = ggml_view_2d(mctx, exp_out, n_embd, 1, exp_out->nb[2], 0);
-                            for (int k = 1; k < k_exec; ++k) {
+                            for (int k = 1; k < n_act_dec; ++k) {
                                 moe_sum = ggml_add(mctx, moe_sum, ggml_view_2d(mctx, exp_out, n_embd, 1, exp_out->nb[2], k * exp_out->nb[1]));
                             }
                             ggml_tensor * h_conv = op_convolve(mctx, mgf, moe_sum, L.ffn_post_conv, nullptr,
@@ -2742,8 +2740,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             ggml_build_forward_expand(mgf, ggml_cpy(mctx, h_out, slice1(mctx, act_cur_)));
 
                             ggml_gallocr_alloc_graph(alloc_layer_, mgf);
-                            ggml_backend_tensor_set(inp_ids, local_ids, 0, (size_t) k_exec * sizeof(int32_t));
-                            ggml_backend_tensor_set(inp_wts, local_wts, 0, (size_t) k_exec * sizeof(float));
+                            ggml_backend_tensor_set(inp_ids, local_ids, 0, (size_t) n_act_dec * sizeof(int32_t));
+                            ggml_backend_tensor_set(inp_wts, local_wts, 0, (size_t) n_act_dec * sizeof(float));
                             ggml_backend_graph_compute(backend_main_, mgf);
                         } else {
                             ggml_tensor * z = ggml_fill(mctx, ggml_new_tensor_2d(mctx, GGML_TYPE_F32, n_embd, 1), 0.0f);
@@ -3255,12 +3253,16 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     }
 
                     // Build local routing ids/weights for this chunk (out-of-chunk slots get sentinel -1 -> 0-FLOPs skip!)
+                    // On Metal (mul_mv_id without simdgroup_mm), id=-1 causes negative-offset OOB read -> NaN*0=NaN.
+                    // Map skipped/out-of-chunk slots to safe id=0 with weight=0.0f on Metal; keep -1 zero-skip on CPU/CUDA/Vulkan!
+                    const std::string bname_pf = ggml_backend_name(backend_main_);
+                    const bool metal_no_neg_id = (bname_pf.rfind("MTL", 0) == 0 || bname_pf.rfind("Metal", 0) == 0);
                     for (int32_t t = 0; t < n_tokens; ++t) {
                         for (int32_t k = 0; k < k_exec; ++k) {
                             const size_t pos = (size_t) t * k_exec + k;
                             const int32_t e  = batch_ids[pos];
                             const int32_t le = (e >= 0 && e < hp.n_expert) ? exp_to_local[e] : -1;
-                            local_ids[pos] = le;
+                            local_ids[pos] = (le >= 0) ? le : (metal_no_neg_id ? 0 : -1);
                             local_wts[pos] = (le >= 0) ? batch_wts[pos] : 0.0f;
                         }
                     }
@@ -3501,12 +3503,16 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                         }
                     }
 
+                    // On Metal (mul_mv_id without simdgroup_mm), id=-1 causes negative-offset OOB read -> NaN*0=NaN.
+                    // Map skipped/out-of-chunk slots to safe id=0 with weight=0.0f on Metal; keep -1 zero-skip on CPU/CUDA/Vulkan!
+                    const std::string bname_pf = ggml_backend_name(backend_main_);
+                    const bool metal_no_neg_id = (bname_pf.rfind("MTL", 0) == 0 || bname_pf.rfind("Metal", 0) == 0);
                     for (int32_t t = 0; t < n_tokens; ++t) {
                         for (int32_t k = 0; k < k_exec; ++k) {
                             const size_t pos = (size_t) t * k_exec + k;
                             const int32_t e  = batch_ids[pos];
                             const int32_t le = (e >= 0 && e < hp.n_expert) ? exp_to_local[e] : -1;
-                            local_ids[pos] = le;
+                            local_ids[pos] = (le >= 0) ? le : (metal_no_neg_id ? 0 : -1);
                             local_wts[pos] = (le >= 0) ? batch_wts[pos] : 0.0f;
                         }
                     }
