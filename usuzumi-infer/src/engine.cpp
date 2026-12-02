@@ -991,9 +991,12 @@ ggml_tensor * InklingEngine::build_qsa_mask(ggml_context * ctx, ggml_cgraph * gf
     ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, n_tokens]
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
 
-    // Only sparsify once cached context exceeds the QSA crossover threshold (0 = auto: max(budget*8, 32768))
-    // Below crossover (e.g. <=16K on 72 GB/s iGPUs), dense Q8_0 KV scan is faster than indexer+gather overhead!
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
+    // Asymmetric QSA auto crossover:
+    //   - Decode (n_tokens == 1): Compact-Gather QSA beats Dense starting at 32K (default 24576 -> active at 32K!)
+    //   - Prefill (n_tokens > 1): Dense FA stays faster through 32K on iGPUs (default 65536 -> 0% prefill penalty at 16K-32K!)
+    const int32_t qsa_thresh = (n_tokens == 1)
+        ? ((cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 4, 24576))
+        : ((cfg_.qsa_prefill_min_ctx > 0) ? cfg_.qsa_prefill_min_ctx : 65536);
     if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return nullptr;
 
     const int64_t n_pool = pool_idxs->ne[1];
@@ -1047,7 +1050,7 @@ bool InklingEngine::build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf,
     ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, 1]
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
 
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 4, 24576);
     if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return false;
 
     const int64_t n_pool = pool_idxs->ne[1];
@@ -1166,7 +1169,9 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
     cg.inp_qsa_pool_idxs = nullptr;
     cg.inp_qsa_pool_mask = nullptr;
     cg.inp_qsa_tail_idxs = nullptr;
-    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
+    const int32_t qsa_thresh = (n_tokens == 1)
+        ? ((cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 4, 24576))
+        : ((cfg_.qsa_prefill_min_ctx > 0) ? cfg_.qsa_prefill_min_ctx : 65536);
     if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
         const int32_t n_pool = n_kv_f_view / 4;
         cg.inp_qsa_pool_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
@@ -1824,7 +1829,7 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
         dev_rel_s_   = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, n_kv_s_view, 1);
         dev_qsa_pool_idxs_ = dev_qsa_pool_mask_ = dev_qsa_tail_idxs_ = nullptr;
         dev_moe_ids_ = dev_moe_wts_ = nullptr;
-        const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
+        const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 4, 24576);
         if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
             const int32_t n_pool = n_kv_f_view / 4;
             dev_qsa_pool_idxs_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, 4, n_pool);
@@ -3141,7 +3146,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
             ggml_tensor * inp_qsa_pidx  = nullptr;
             ggml_tensor * inp_qsa_pmask = nullptr;
             ggml_tensor * inp_qsa_tidx  = nullptr;
-            const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 65536);
+            const int32_t qsa_thresh = (cfg_.qsa_prefill_min_ctx > 0) ? cfg_.qsa_prefill_min_ctx : 65536;
             if (!is_swa && !qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
                 const int32_t n_pool = n_kv_f_view / 4;
                 inp_qsa_pidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);

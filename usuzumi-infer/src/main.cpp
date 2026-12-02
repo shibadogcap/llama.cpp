@@ -148,8 +148,9 @@ int main(int argc, char ** argv) {
         else if (a == "--llkv")            { need(); cfg.llkv_path = argv[++i]; }
         else if (a == "--llkv-min-tokens") { need(); cfg.llkv_min_tokens = std::atoi(argv[++i]); }
         else if (a == "--qsa")             { need(); cfg.qsa_path = argv[++i]; }
-        else if (a == "--qsa-budget")      { need(); cfg.qsa_budget = std::atoi(argv[++i]); }
-        else if (a == "--qsa-min-ctx")     { need(); cfg.qsa_min_ctx = std::atoi(argv[++i]); }
+        else if (a == "--qsa-budget")          { need(); cfg.qsa_budget = std::atoi(argv[++i]); }
+        else if (a == "--qsa-min-ctx")         { need(); cfg.qsa_min_ctx = std::atoi(argv[++i]); }
+        else if (a == "--qsa-prefill-min-ctx") { need(); cfg.qsa_prefill_min_ctx = std::atoi(argv[++i]); }
         else if (a == "--qsa-local")       { need(); cfg.qsa_local = std::atoi(argv[++i]); }
         else if (a == "--qsa-sink")        { need(); cfg.qsa_sink = std::atoi(argv[++i]); }
         else if (a == "--kv-type")         {

@@ -57,7 +57,8 @@ struct EngineConfig {
     int32_t     qsa_budget  = 4096;
     int32_t     qsa_local   = 512;
     int32_t     qsa_sink    = 64;
-    int32_t     qsa_min_ctx = 0; // 0 = auto crossover (65536, >=64K where QSA cleanly beats Dense even on 72 GB/s iGPUs!)
+    int32_t     qsa_min_ctx         = 0; // Decode QSA threshold (0 = auto: 24576 -> activates at 32K where Compact-Gather beats Dense!)
+    int32_t     qsa_prefill_min_ctx = 0; // Prefill QSA threshold (0 = auto: 65536 -> keeps 16K-32K Prefill at full Dense speed!)
 
     bool    profile_ops     = false;
 };
