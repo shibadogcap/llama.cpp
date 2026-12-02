@@ -6,6 +6,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#include <intrin.h>
+#endif
 
 namespace usuzumi {
 
@@ -53,10 +57,16 @@ void CpuFusedMoE::shutdown() {
 }
 
 static inline void cpu_spin_pause() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+    __yield();
+#else
     asm volatile("yield" ::: "memory");
+#endif
 #endif
 }
 

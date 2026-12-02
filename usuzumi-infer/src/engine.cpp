@@ -953,8 +953,10 @@ ggml_tensor * InklingEngine::build_qsa_mask(ggml_context * ctx, ggml_cgraph * gf
     ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, n_tokens]
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
 
-    // Only sparsify once cached context exceeds qsa_budget (zero overhead <= budget!)
-    if (n_kv_f_view <= cfg_.qsa_budget || !pool_idxs || !pool_mask || !tail_idxs) return nullptr;
+    // Only sparsify once cached context exceeds the QSA crossover threshold (0 = auto: max(budget*8, 32768))
+    // Below crossover (e.g. <=16K on 72 GB/s iGPUs), dense Q8_0 KV scan is faster than indexer+gather overhead!
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return nullptr;
 
     const int64_t n_pool = pool_idxs->ne[1];
     ggml_tensor * pooled = nullptr;
@@ -1007,7 +1009,8 @@ bool InklingEngine::build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf,
     ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, 1]
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
 
-    if (n_kv_f_view <= cfg_.qsa_budget || !pool_idxs || !pool_mask || !tail_idxs) return false;
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    if (n_kv_f_view <= qsa_thresh || !pool_idxs || !pool_mask || !tail_idxs) return false;
 
     const int64_t n_pool = pool_idxs->ne[1];
     ggml_tensor * pk_t = qsa_pk_cache_.at(il);
@@ -1125,7 +1128,8 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
     cg.inp_qsa_pool_idxs = nullptr;
     cg.inp_qsa_pool_mask = nullptr;
     cg.inp_qsa_tail_idxs = nullptr;
-    if (!qsa_layers_.empty() && n_kv_f_view > cfg_.qsa_budget) {
+    const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
         const int32_t n_pool = n_kv_f_view / 4;
         cg.inp_qsa_pool_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
         cg.inp_qsa_pool_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
@@ -1559,7 +1563,9 @@ bool InklingEngine::eval_chunk(const int32_t * tokens, const float * embd, int32
 
     const int32_t total_after = n_past_ + n_tokens;
     // Leave >=1 unused cell at n_kv_f_view-1 (mask=-inf) so Compact-Gather QSA tail padding never double-counts!
-    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, 256));
+    // For multi-token prefill > 2048, round in 2048-token steps to cut repeated graph rebuilds/gallocr churn by 4-8x!
+    const int32_t kv_f_align = (n_tokens > 1 && total_after > 2048) ? 2048 : 256;
+    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, kv_f_align));
     const int32_t n_kv_s_view = std::min(n_kv_swa_, pad_up(total_after, 256));
 
     const bool is_dec = (n_tokens == 1 && !is_embd_in && !all_argmax);
@@ -1740,7 +1746,8 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
         dev_rel_f_   = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, n_kv_f_view, 1);
         dev_rel_s_   = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, n_kv_s_view, 1);
         dev_qsa_pool_idxs_ = dev_qsa_pool_mask_ = dev_qsa_tail_idxs_ = nullptr;
-        if (!qsa_layers_.empty() && n_kv_f_view > cfg_.qsa_budget) {
+        const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+    if (!qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
             const int32_t n_pool = n_kv_f_view / 4;
             dev_qsa_pool_idxs_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_I32, 4, n_pool);
             dev_qsa_pool_mask_ = ggml_new_tensor_2d(dec_inp_ctx_, GGML_TYPE_F16, n_pool, 1);
@@ -2158,7 +2165,9 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
 
     const int32_t total_after = n_past_ + n_tokens;
     // Leave >=1 unused cell at n_kv_f_view-1 (mask=-inf) so Compact-Gather QSA tail padding never double-counts!
-    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, 256));
+    // For multi-token prefill > 2048, round in 2048-token steps to cut repeated graph rebuilds/gallocr churn by 4-8x!
+    const int32_t kv_f_align = (n_tokens > 1 && total_after > 2048) ? 2048 : 256;
+    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, kv_f_align));
     const int32_t n_kv_s_view = std::min(n_kv_swa_, pad_up(total_after, 256));
 
     // Prepare host arrays once per chunk (1-token decode uses O(1) incremental H2D on Full-Attn mask/rel!)
@@ -2957,7 +2966,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
             ggml_tensor * inp_qsa_pidx  = nullptr;
             ggml_tensor * inp_qsa_pmask = nullptr;
             ggml_tensor * inp_qsa_tidx  = nullptr;
-            if (!is_swa && !qsa_layers_.empty() && n_kv_f_view > cfg_.qsa_budget) {
+            const int32_t qsa_thresh = (cfg_.qsa_min_ctx > 0) ? cfg_.qsa_min_ctx : std::max<int32_t>(cfg_.qsa_budget * 8, 32768);
+            if (!is_swa && !qsa_layers_.empty() && n_kv_f_view > qsa_thresh) {
                 const int32_t n_pool = n_kv_f_view / 4;
                 inp_qsa_pidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
                 inp_qsa_pmask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);

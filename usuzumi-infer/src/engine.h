@@ -54,9 +54,10 @@ struct EngineConfig {
     // Optional QSA v3 block-sparse indexer (QSAW v1 binary, e.g. inkling2-qsa-indexer-v3.bin, 22.5 MiB)
     // Keeps Full-Attn 8L O(1) at 32K/64K/256K/1M context!
     std::string qsa_path;
-    int32_t     qsa_budget = 4096;
-    int32_t     qsa_local  = 512;
-    int32_t     qsa_sink   = 64; // Minimum chunk size for LLKV 24/48L or 36/48L prefill acceleration
+    int32_t     qsa_budget  = 4096;
+    int32_t     qsa_local   = 512;
+    int32_t     qsa_sink    = 64;
+    int32_t     qsa_min_ctx = 0; // 0 = auto crossover (max(qsa_budget*8, 32768)) so <=16K stays fast Dense!
 
     bool    profile_ops     = false;
 };
