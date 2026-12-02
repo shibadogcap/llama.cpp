@@ -2,19 +2,25 @@
 
 #include "types.glsl"
 
-// Fused Inkling2 Loop Controller Up projection + gated combine:
+// Fused Inkling2 Loop Controller Up projection + gated combine (F32 & F16 weights via W_F16):
 //   g = dot(wg[i], gate[t]), f = dot(wf[i], gate[t])
 //   dst[t, i] = (cur[t, i] - tanh(f) * cur[t, i]) + tanh(g) * msg[t, i]
-// One thread per output channel i (256 threads/workgroup), caching gate[t, 0..rank-1] in shared memory!
+// Uses local_size_x = 64 (32 WGs across n=2048 -> 4x higher CU occupancy on RDNA3/Arc/RTX!)
+// and unpackHalf2x16 when W_F16 is defined (100% portable, -50% weight bandwidth!).
 
 layout (binding = 0) readonly  buffer CurBuf  { float data_cur[]; };
 layout (binding = 1) readonly  buffer MsgBuf  { float data_msg[]; };
 layout (binding = 2) readonly  buffer GateBuf { float data_gate[]; };
+#ifdef W_F16
+layout (binding = 3) readonly  buffer WgBuf   { uint  data_wg[]; };
+layout (binding = 4) readonly  buffer WfBuf   { uint  data_wf[]; };
+#else
 layout (binding = 3) readonly  buffer WgBuf   { float data_wg[]; };
 layout (binding = 4) readonly  buffer WfBuf   { float data_wf[]; };
+#endif
 layout (binding = 5) writeonly buffer DstBuf  { float data_dst[]; };
 
-layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout (push_constant) uniform parameter {
     uint32_t n;
@@ -22,8 +28,8 @@ layout (push_constant) uniform parameter {
     uint32_t cur_s1;
     uint32_t msg_s1;
     uint32_t gate_s1;
-    uint32_t wg_s1;
-    uint32_t wf_s1;
+    uint32_t wg_s1;   // in elements (floats for F32, halfs for F16)
+    uint32_t wf_s1;   // in elements (floats for F32, halfs for F16)
     uint32_t dst_s1;
 } p;
 
@@ -31,13 +37,15 @@ shared float s_gate[256];
 
 void main() {
     const uint32_t tid = gl_LocalInvocationID.x;
-    const uint32_t i   = gl_WorkGroupID.x * 256u + tid;
+    const uint32_t i   = gl_WorkGroupID.x * 64u + tid;
     const uint32_t t   = gl_WorkGroupID.y;
     const uint32_t g_off = t * p.gate_s1;
 
     const bool use_shared = (p.rank <= 256u);
-    if (use_shared && tid < p.rank) {
-        s_gate[tid] = data_gate[g_off + tid];
+    if (use_shared) {
+        for (uint32_t k = tid; k < p.rank; k += 64u) {
+            s_gate[k] = data_gate[g_off + k];
+        }
     }
     barrier();
 
@@ -50,6 +58,32 @@ void main() {
 
     float g = 0.0;
     float f = 0.0;
+#ifdef W_F16
+    const uint32_t r2   = p.rank >> 1u;
+    const uint32_t wg2  = wg_off >> 1u;
+    const uint32_t wf2  = wf_off >> 1u;
+    if (use_shared) {
+        for (uint32_t k2 = 0u; k2 < r2; ++k2) {
+            const uint32_t k = k2 << 1u;
+            const float x0 = s_gate[k];
+            const float x1 = s_gate[k + 1u];
+            const vec2 vg = unpackHalf2x16(data_wg[wg2 + k2]);
+            const vec2 vf = unpackHalf2x16(data_wf[wf2 + k2]);
+            g = fma(vg.x, x0, fma(vg.y, x1, g));
+            f = fma(vf.x, x0, fma(vf.y, x1, f));
+        }
+    } else {
+        for (uint32_t k2 = 0u; k2 < r2; ++k2) {
+            const uint32_t k = k2 << 1u;
+            const float x0 = data_gate[g_off + k];
+            const float x1 = data_gate[g_off + k + 1u];
+            const vec2 vg = unpackHalf2x16(data_wg[wg2 + k2]);
+            const vec2 vf = unpackHalf2x16(data_wf[wf2 + k2]);
+            g = fma(vg.x, x0, fma(vg.y, x1, g));
+            f = fma(vf.x, x0, fma(vf.y, x1, f));
+        }
+    }
+#else
     if (use_shared) {
         for (uint32_t k = 0u; k < p.rank; ++k) {
             const float x = s_gate[k];
@@ -63,6 +97,7 @@ void main() {
             f = fma(data_wf[wf_off + k], x, f);
         }
     }
+#endif
 
     const float c = data_cur[t * p.cur_s1 + i];
     const float m = data_msg[t * p.msg_s1 + i];

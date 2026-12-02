@@ -4204,6 +4204,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32,      "inkling2_depth_mix_f32",      inkling2_depth_mix_f32_len,      inkling2_depth_mix_f32_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32, "inkling2_loop_ctrl_down_f32", inkling2_loop_ctrl_down_f32_len, inkling2_loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32,   "inkling2_loop_ctrl_up_f32",   inkling2_loop_ctrl_up_f32_len,   inkling2_loop_ctrl_up_f32_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f16, "inkling2_loop_ctrl_down_f16", inkling2_loop_ctrl_down_f16_len, inkling2_loop_ctrl_down_f16_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f16,   "inkling2_loop_ctrl_up_f16",   inkling2_loop_ctrl_up_f16_len,   inkling2_loop_ctrl_up_f16_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_short_conv_f32,     "inkling2_short_conv_f32",     inkling2_short_conv_f32_len,     inkling2_short_conv_f32_data,     "main", 7, sizeof(vk_op_inkling2_short_conv_push_constants),     {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pool1d_f32, "pool1d_f32", pool1d_f32_len, pool1d_f32_data, "main", 2, sizeof(vk_op_pool1d_push_constants), {512, 1, 1}, {}, 1);
@@ -13525,15 +13527,23 @@ static bool ggml_vk_match_inkling2_depth_mix(const ggml_cgraph * cgraph, int i, 
 }
 
 static bool ggml_vk_match_inkling2_loop_ctrl(const ggml_cgraph * cgraph, int i, bool check_mem, vk_inkling2_match & out) {
-    static constexpr ggml_op ops[] = {
+    static constexpr ggml_op ops_sep[] = {
         GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
         GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
     };
+    static constexpr ggml_op ops_pack[] = {
+        GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY,
+        GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_ADD,
+    };
     constexpr int n = 12;
     if (i + n > cgraph->n_nodes) return false;
+
+    bool is_sep = true, is_pack = true;
     for (int k = 0; k < n; ++k) {
-        if (cgraph->nodes[i + k]->op != ops[k]) return false;
+        if (cgraph->nodes[i + k]->op != ops_sep[k])  is_sep  = false;
+        if (cgraph->nodes[i + k]->op != ops_pack[k]) is_pack = false;
     }
+    if (!is_sep && !is_pack) return false;
 
     ggml_tensor * const * nd = cgraph->nodes + i;
     const ggml_tensor * cc = nd[0];
@@ -13546,17 +13556,40 @@ static bool ggml_vk_match_inkling2_loop_ctrl(const ggml_cgraph * cgraph, int i, 
     const ggml_tensor * msg  = cc->src[1]->src[0];
     ggml_tensor *       down = nd[3];
     const ggml_tensor * wd   = down->src[0];
-    const ggml_tensor * wf   = nd[4]->src[0];
-    const ggml_tensor * wg   = nd[8]->src[0];
+    const ggml_tensor * wf   = nullptr;
+    const ggml_tensor * wg   = nullptr;
     ggml_tensor *       dst  = nd[11];
 
-    if (!cur || !msg || !wd || !wf || !wg ||
-        nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
-        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] ||
-        nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur || nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] ||
-        nd[8]->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH || nd[9]->src[0] != nd[8] ||
-        nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg || dst->src[0] != nd[7] || dst->src[1] != nd[10]) {
-        return false;
+    if (is_sep) {
+        wf = nd[4]->src[0];
+        wg = nd[8]->src[0];
+        if (!cur || !msg || !wd || !wf || !wg ||
+            nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
+            ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] ||
+            nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur || nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] ||
+            nd[8]->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH || nd[9]->src[0] != nd[8] ||
+            nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg || dst->src[0] != nd[7] || dst->src[1] != nd[10]) {
+            return false;
+        }
+    } else {
+        // Packed gain+forget [rank, 2*ne]: gain in rows [0..ne), forget in rows [ne..2*ne)
+        const ggml_tensor * wgf = nd[4]->src[0];
+        if (!cur || !msg || !wd || !wgf ||
+            nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
+            ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] ||
+            nd[6]->src[0] != nd[5] || nd[7]->src[0] != nd[6] || nd[7]->src[1] != cur ||
+            nd[8]->src[0] != cur || nd[8]->src[1] != nd[7] ||
+            nd[9]->src[0] != nd[5] || nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg ||
+            dst->src[0] != nd[8] || dst->src[1] != nd[10]) {
+            return false;
+        }
+        // Verify view offsets match gain=[0..ne) and forget=[ne..2*ne)
+        size_t f_off = 0, g_off = 0;
+        std::memcpy(&f_off, nd[6]->op_params, sizeof(f_off));
+        std::memcpy(&g_off, nd[9]->op_params, sizeof(g_off));
+        if (g_off != 0 || f_off != (size_t) cur->ne[0] * sizeof(float)) return false;
+        wg = wgf;
+        wf = wgf;
     }
 
     const int64_t ne   = cur->ne[0];
@@ -13568,18 +13601,28 @@ static bool ggml_vk_match_inkling2_loop_ctrl(const ggml_cgraph * cgraph, int i, 
         !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
         return false;
     }
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst }) {
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, down, dst }) {
         if (t->type != GGML_TYPE_F32) return false;
+    }
+    const ggml_type wt = wd->type;
+    if ((wt != GGML_TYPE_F32 && wt != GGML_TYPE_F16) || wf->type != wt || wg->type != wt) {
+        return false;
+    }
+    if (wt == GGML_TYPE_F16 && ((ne & 1) != 0 || (rank & 1) != 0)) {
+        return false;
     }
     for (const ggml_tensor * w : { wd, wf, wg }) {
         if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) return false;
     }
-    if (wd->ne[0] != 2*ne || wf->ne[0] != rank || wg->ne[0] != rank || wf->ne[1] != ne || wg->ne[1] != ne) {
-        return false;
+    if (wd->ne[0] != 2*ne) return false;
+    if (is_sep) {
+        if (wf->ne[0] != rank || wg->ne[0] != rank || wf->ne[1] != ne || wg->ne[1] != ne) return false;
+    } else {
+        if (wg->ne[0] != rank || wg->ne[1] != 2*ne) return false;
     }
 
     const int outs[] = { i + 3, i + n - 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2)) return false;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, is_sep ? ops_sep : ops_pack, outs, 2)) return false;
     if (check_mem && (!ggml_vk_inkling2_check_ranges(cgraph, i, n, outs, 2) || ggml_vk_inkling2_overlap(dst, down))) {
         return false;
     }
@@ -13590,6 +13633,7 @@ static bool ggml_vk_match_inkling2_loop_ctrl(const ggml_cgraph * cgraph, int i, 
     out.name          = "INKLING2_LOOP_CTRL";
     out.t0 = cur; out.t1 = msg; out.t2 = wd; out.t3 = wg; out.t4 = wf;
     out.d0 = dst; out.d1 = down;
+    out.flag0         = is_pack;
     out.f0 = ggml_get_op_params_f32(nd[1], 0);
     return true;
 }
@@ -13963,16 +14007,26 @@ void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& 
             const uint32_t T    = (uint32_t) cur->ne[1];
             const uint32_t rank = (uint32_t) wd->ne[1];
 
+            const bool is_f16 = (wd->type == GGML_TYPE_F16);
+            const size_t w_esz = is_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+
             vk_subbuffer cur_buf  = ggml_vk_tensor_subbuffer(ctx, cur);
             vk_subbuffer msg_buf  = ggml_vk_tensor_subbuffer(ctx, msg);
             vk_subbuffer wd_buf   = ggml_vk_tensor_subbuffer(ctx, wd);
             vk_subbuffer wg_buf   = ggml_vk_tensor_subbuffer(ctx, wg);
             vk_subbuffer wf_buf   = ggml_vk_tensor_subbuffer(ctx, wf);
+            if (m.flag0) {
+                // Packed ctrl_gf [rank, 2*n]: forget lives in the second half (offset = n * wg->nb[1])
+                const size_t half_bytes = (size_t) n * wg->nb[1];
+                wg_buf.size = half_bytes;
+                wf_buf.offset += half_bytes;
+                wf_buf.size = half_bytes;
+            }
             vk_subbuffer gate_buf = ggml_vk_tensor_subbuffer(ctx, gate);
             vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
 
-            vk_pipeline p_down = ctx->device->pipeline_inkling2_loop_ctrl_down_f32;
-            vk_pipeline p_up   = ctx->device->pipeline_inkling2_loop_ctrl_up_f32;
+            vk_pipeline p_down = is_f16 ? ctx->device->pipeline_inkling2_loop_ctrl_down_f16 : ctx->device->pipeline_inkling2_loop_ctrl_down_f32;
+            vk_pipeline p_up   = is_f16 ? ctx->device->pipeline_inkling2_loop_ctrl_up_f16   : ctx->device->pipeline_inkling2_loop_ctrl_up_f32;
             ggml_pipeline_request_descriptor_sets(ctx, p_down, 1);
             ggml_pipeline_request_descriptor_sets(ctx, p_up, 1);
 
@@ -13980,7 +14034,7 @@ void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& 
             pc_d.n       = n;
             pc_d.cur_s1  = (uint32_t) (cur->nb[1] / sizeof(float));
             pc_d.msg_s1  = (uint32_t) (msg->nb[1] / sizeof(float));
-            pc_d.w_s1    = (uint32_t) (wd->nb[1] / sizeof(float));
+            pc_d.w_s1    = (uint32_t) (wd->nb[1] / w_esz);
             pc_d.gate_s1 = (uint32_t) (gate->nb[1] / sizeof(float));
             pc_d.eps     = m.f0;
 
@@ -13993,11 +14047,11 @@ void ggml_vk_inkling2_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& 
             pc_u.cur_s1  = pc_d.cur_s1;
             pc_u.msg_s1  = pc_d.msg_s1;
             pc_u.gate_s1 = pc_d.gate_s1;
-            pc_u.wg_s1   = (uint32_t) (wg->nb[1] / sizeof(float));
-            pc_u.wf_s1   = (uint32_t) (wf->nb[1] / sizeof(float));
+            pc_u.wg_s1   = (uint32_t) (wg->nb[1] / w_esz);
+            pc_u.wf_s1   = (uint32_t) (wf->nb[1] / w_esz);
             pc_u.dst_s1  = (uint32_t) (dst->nb[1] / sizeof(float));
 
-            ggml_vk_dispatch_pipeline(ctx, subctx, p_up, { cur_buf, msg_buf, gate_buf, wg_buf, wf_buf, dst_buf }, pc_u, { CEIL_DIV(n, 256u), T, 1u });
+            ggml_vk_dispatch_pipeline(ctx, subctx, p_up, { cur_buf, msg_buf, gate_buf, wg_buf, wf_buf, dst_buf }, pc_u, { CEIL_DIV(n, 64u), T, 1u });
             break;
         }
         case VK_INKLING2_FUSE_SHORT_CONV: {

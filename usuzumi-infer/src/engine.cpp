@@ -169,6 +169,49 @@ ggml_tensor * op_convolve(ggml_context * ctx, ggml_cgraph * gf,
     return out;
 }
 
+// Universal FlashAttention with 2-stage portable fallback:
+//   1) Indexed-bias FLASH_ATTN_EXT (CUDA / Vulkan / CPU / Apple Silicon Metal)
+//   2) Dense-mask FLASH_ATTN_EXT (backends supporting FA without indexed bias)
+//   3) Standard KQ = mul_mat(K,Q) -> soft_max_ext(mask, sinks) -> mul_mat(V^T, P)
+//      (for Intel UHD Metal / older GPUs without simdgroup_mm FLASH_ATTN_EXT!)
+ggml_tensor * op_flash_or_std_attn(ggml_context * ctx, ggml_backend_t backend,
+                                   ggml_tensor * Q_fa, ggml_tensor * K_fa, ggml_tensor * V_fa,
+                                   ggml_tensor * kq_mask, ggml_tensor * table, ggml_tensor * rel_idx,
+                                   ggml_tensor * zero_s, int64_t head_dim, int64_t n_head, int64_t n_tokens,
+                                   int32_t n_kv_max = 0) {
+    const float scale = 1.0f / std::sqrt((float) head_dim);
+    ggml_tensor * attn = ggml_flash_attn_ext(ctx, Q_fa, K_fa, V_fa, kq_mask, scale, 0.0f, 0.0f);
+    ggml_flash_attn_ext_add_sinks(attn, zero_s);
+    ggml_flash_attn_ext_set_n_kv_max(attn, n_kv_max);
+    ggml_prec_set_acc(attn, GGML_PREC_F32);
+    ggml_flash_attn_ext_add_indexed_bias(attn, table, rel_idx);
+
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    if (dev && !ggml_backend_dev_supports_op(dev, attn)) {
+        // Stage 2: materialize dense relative-bias + mask tensor [n_kv, n_tokens, n_head, 1]
+        ggml_tensor * t_perm = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
+        ggml_tensor * bias   = ggml_get_rows(ctx, t_perm, rel_idx);
+        bias = ggml_reshape_4d(ctx, bias, n_head, rel_idx->ne[0], n_tokens, 1);
+        bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
+        ggml_tensor * dm = ggml_cast(ctx, ggml_add(ctx, bias, ggml_cast(ctx, kq_mask, GGML_TYPE_F32)), GGML_TYPE_F16);
+        ggml_flash_attn_ext_add_indexed_bias(attn, nullptr, nullptr);
+        attn->src[3] = dm;
+
+        if (!ggml_backend_dev_supports_op(dev, attn)) {
+            // Stage 3: standard Attention (works on Intel UHD 630 Metal & every GGML backend!)
+            ggml_tensor * kq = ggml_mul_mat(ctx, K_fa, Q_fa); // [n_kv, n_tokens, n_head, 1]
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+            kq = ggml_soft_max_ext(ctx, kq, dm, scale, 0.0f);
+            ggml_soft_max_add_sinks(kq, zero_s);
+            ggml_tensor * V_f32 = (V_fa->type == GGML_TYPE_F32) ? V_fa : ggml_cast(ctx, ggml_cont(ctx, V_fa), GGML_TYPE_F32);
+            ggml_tensor * V_t   = ggml_cont(ctx, ggml_transpose(ctx, V_f32)); // [n_kv, head_dim, n_head_kv, 1]
+            ggml_tensor * kqv   = ggml_mul_mat(ctx, V_t, kq); // [head_dim, n_tokens, n_head, 1]
+            attn = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)); // [head_dim, n_head, n_tokens, 1]
+        }
+    }
+    return attn;
+}
+
 } // namespace
 
 InklingEngine::~InklingEngine() {
@@ -578,6 +621,8 @@ bool InklingEngine::commit_speculative(int32_t n_accepted, int32_t n_batch) {
     if (spec_sconv_hist_.empty() || !spec_sconv_hist_[0]) return false;
 
     // Zero-FLOPs ShortConv rollback: copy 3-slot window [n_accepted+1 .. n_accepted+3] from spec_sconv_hist_ -> sconv_state_!
+    // CRITICAL: NEVER touch alloc_prefill_ here — reusing alloc_prefill_ invalidates prefill_graph_'s allocated tensor buffers!
+    // Instead, allocate a tiny dedicated gallocr (0 bytes of intermediate buffers, pure persistent view->dst copies).
     const int64_t w = hp.n_shortconv_l_cache - 1;
     const int64_t ch = hp.n_sconv_channels;
     const int64_t col_off = (int64_t)(n_accepted + 1);
@@ -592,9 +637,10 @@ bool InklingEngine::commit_speculative(int32_t n_accepted, int32_t n_batch) {
                                          col_off * spec_sconv_hist_[il]->nb[0]);
         ggml_build_forward_expand(gf, ggml_cpy(ctx, src, sconv_state_[il]));
     }
-    ggml_gallocr_t al = alloc_layer_ ? alloc_layer_ : alloc_prefill_;
+    ggml_gallocr_t al = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_main_));
     ggml_gallocr_alloc_graph(al, gf);
     ggml_backend_graph_compute(backend_main_, gf);
+    ggml_gallocr_free(al);
     ggml_free(ctx);
     return true;
 }
@@ -939,6 +985,58 @@ ggml_tensor * InklingEngine::build_qsa_mask(ggml_context * ctx, ggml_cgraph * gf
     return ggml_reshape_4d(ctx, sel, sel->ne[0], sel->ne[1], 1, 1);
 }
 
+bool InklingEngine::build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf, int il, int32_t n_kv_f_view,
+                                           int64_t head_dim, int64_t n_head_kv,
+                                           ggml_tensor * qsa_feat, ggml_tensor * k_idx_f,
+                                           ggml_tensor * base_mask_f, ggml_tensor * base_rel_f,
+                                           ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                                           QsaCompactAttn & out) const {
+    auto it = qsa_layers_.find(il);
+    auto ik = qsa_k_cache_.find(il);
+    if (it == qsa_layers_.end() || ik == qsa_k_cache_.end() || !qsa_feat) return false;
+    const auto & ql = it->second;
+    ggml_tensor * k_cache_t = ik->second;
+
+    // Always project and store raw indexer key (d=128) into global QSA cache
+    ggml_tensor * k_raw = ggml_mul_mat(ctx, ql.wk, qsa_feat); // [128, 1]
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_t, k_raw, k_idx_f));
+
+    if (n_kv_f_view <= cfg_.qsa_budget || !pool_idxs || !pool_mask || !tail_idxs) return false;
+
+    const int64_t n_pool = pool_idxs->ne[1];
+    ggml_tensor * pk_t = qsa_pk_cache_.at(il);
+    ggml_tensor * pooled = ggml_view_3d(ctx, pk_t, 128, 1, n_pool, pk_t->nb[1], pk_t->nb[1], 0);
+
+    ggml_tensor * iq = ggml_mul_mat(ctx, ql.wq, qsa_feat); // [512, 1]
+    iq = ggml_reshape_3d(ctx, iq, 128, 4, 1);
+    iq = ggml_mul(ctx, ggml_rms_norm(ctx, iq, 1e-6f), ql.q_norm);
+
+    ggml_tensor * w_rep = ggml_reshape_2d(ctx, ql.w_head_scaled, 4, 1);
+    ggml_tensor * score = ggml_lightning_indexer(ctx, iq, pooled, w_rep, pool_mask); // [n_pool, 1]
+
+    const int64_t n_top_pool = std::max<int64_t>(1, std::min<int64_t>(n_pool, cfg_.qsa_budget / 4 - 1));
+    ggml_tensor * top_k = ggml_top_k(ctx, score, n_top_pool); // [n_top_pool, 1]
+
+    // Compact-Gather: gather ONLY M = 4*n_top_pool + 4 (<= budget) cells into dense F16 K/V/rel/mask!
+    // Eliminates O(n_kv) sparse-mask scanning in flash_attn_ext across ALL backends (CUDA/Vulkan/Metal/CPU)!
+    const int64_t M = 4 * n_top_pool + 4;
+    ggml_tensor * p_cells = ggml_get_rows(ctx, pool_idxs, ggml_reshape_1d(ctx, ggml_cont(ctx, top_k), n_top_pool)); // [4, n_top_pool]
+    ggml_tensor * sel_cells = ggml_concat(ctx,
+        ggml_reshape_1d(ctx, p_cells, 4 * n_top_pool),
+        ggml_reshape_1d(ctx, tail_idxs, 4), 0); // [M] I32
+
+    ggml_tensor * K_c = ggml_cast(ctx, ggml_get_rows(ctx, k_cache_[il], sel_cells), GGML_TYPE_F16); // [n_embd_kv, M]
+    ggml_tensor * V_c = ggml_cast(ctx, ggml_get_rows(ctx, v_cache_[il], sel_cells), GGML_TYPE_F16); // [n_embd_kv, M]
+    out.K_fa = ggml_permute(ctx, ggml_reshape_3d(ctx, K_c, head_dim, n_head_kv, M), 0, 2, 1, 3);
+    out.V_fa = ggml_permute(ctx, ggml_reshape_3d(ctx, V_c, head_dim, n_head_kv, M), 0, 2, 1, 3);
+
+    ggml_tensor * rel_col  = ggml_reshape_2d(ctx, base_rel_f,  1, n_kv_f_view);
+    ggml_tensor * mask_col = ggml_reshape_2d(ctx, base_mask_f, 1, n_kv_f_view);
+    out.rel_c  = ggml_reshape_2d(ctx, ggml_get_rows(ctx, rel_col,  sel_cells), M, 1); // [M, 1] I32
+    out.mask_c = ggml_cast(ctx, ggml_reshape_2d(ctx, ggml_get_rows(ctx, mask_col, sel_cells), M, 1), GGML_TYPE_F16); // [M, 1] F16
+    return true;
+}
+
 bool InklingEngine::ensure_gpu_stage_buffers(int32_t n_exps_needed) {
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto & L : model_.layers) {
@@ -1204,24 +1302,9 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
             ggml_tensor * kq_mask = qsa_mask ? qsa_mask : (is_swa ? cg.inp_mask_s : cg.inp_mask_f);
             ggml_tensor * rel_idx = is_swa ? cg.inp_rel_s  : cg.inp_rel_f;
 
-            ggml_tensor * attn = ggml_flash_attn_ext(ctx, Q_fa, K_fa, V_fa, kq_mask,
-                                                     1.0f / std::sqrt((float) head_dim), 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(attn, zero_s);
-            ggml_flash_attn_ext_set_n_kv_max(attn, qsa_mask ? cfg_.qsa_budget : 0);
-            ggml_prec_set_acc(attn, GGML_PREC_F32);
-            ggml_flash_attn_ext_add_indexed_bias(attn, table, rel_idx);
-
-            // Check if GPU supports indexed bias FA; fallback to dense mask if needed (same logic as llama-graph.cpp:3311)
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend_main_);
-            if (dev && !ggml_backend_dev_supports_op(dev, attn)) {
-                ggml_flash_attn_ext_add_indexed_bias(attn, nullptr, nullptr);
-                ggml_tensor * t_perm = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
-                ggml_tensor * bias   = ggml_get_rows(ctx, t_perm, rel_idx);
-                bias = ggml_reshape_4d(ctx, bias, n_head, rel_idx->ne[0], n_tokens, 1);
-                bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
-                ggml_tensor * dm = ggml_cast(ctx, ggml_add(ctx, bias, ggml_cast(ctx, kq_mask, GGML_TYPE_F32)), GGML_TYPE_F16);
-                attn->src[3] = dm;
-            }
+            ggml_tensor * attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, K_fa, V_fa, kq_mask,
+                                                      table, rel_idx, zero_s, head_dim, n_head, n_tokens,
+                                                      qsa_mask ? cfg_.qsa_budget : 0);
 
             attn = ggml_reshape_2d(ctx, attn, attn->ne[0] * attn->ne[1], attn->ne[2] * attn->ne[3]);
             attn = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate_pre));
@@ -1469,7 +1552,8 @@ bool InklingEngine::eval_chunk(const int32_t * tokens, const float * embd, int32
                           (n_tokens >= cfg_.llkv_min_tokens) && !llkv_targets_.empty();
 
     const int32_t total_after = n_past_ + n_tokens;
-    const int32_t n_kv_f_view = pad_up(total_after, 256);
+    // Leave >=1 unused cell at n_kv_f_view-1 (mask=-inf) so Compact-Gather QSA tail padding never double-counts!
+    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, 256));
     const int32_t n_kv_s_view = std::min(n_kv_swa_, pad_up(total_after, 256));
 
     const bool is_dec = (n_tokens == 1 && !is_embd_in && !all_argmax);
@@ -1924,16 +2008,19 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
         table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, sinks_q, 1, n_head, 1));
         ggml_tensor * zero_s = ggml_view_1d(ctx, zero_sinks_t_, n_head, 0);
 
-        ggml_tensor * qsa_mask = (!is_swa && qsa_feat)
-            ? build_qsa_mask(ctx, gf, il, 1, n_kv_f_view, qsa_feat, dev_k_idx_f_, dev_mask_f_,
-                             dev_qsa_pool_idxs_, dev_qsa_pool_mask_, dev_qsa_tail_idxs_, true)
-            : nullptr;
-        ggml_tensor * attn = ggml_flash_attn_ext(ctx, Q_fa, K_fa, V_fa, qsa_mask ? qsa_mask : mask_t,
-                                                 1.0f / std::sqrt((float) head_dim), 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(attn, zero_s);
-        ggml_flash_attn_ext_set_n_kv_max(attn, qsa_mask ? cfg_.qsa_budget : 0);
-        ggml_prec_set_acc(attn, GGML_PREC_F32);
-        ggml_flash_attn_ext_add_indexed_bias(attn, table, rel_t);
+        ggml_tensor * attn = nullptr;
+        QsaCompactAttn qca;
+        if (!is_swa && qsa_feat &&
+            build_qsa_compact_attn(ctx, gf, il, n_kv_f_view, head_dim, n_head_kv,
+                                   qsa_feat, dev_k_idx_f_, dev_mask_f_, dev_rel_f_,
+                                   dev_qsa_pool_idxs_, dev_qsa_pool_mask_, dev_qsa_tail_idxs_, qca)) {
+            // Compact-Gather QSA: dense FlashAttention over ONLY M <= qsa_budget tokens (O(1) at 96K/256K/1M!)
+            attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, qca.K_fa, qca.V_fa, qca.mask_c,
+                                        table, qca.rel_c, zero_s, head_dim, n_head, 1, 0);
+        } else {
+            attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, K_fa, V_fa, mask_t,
+                                        table, rel_t, zero_s, head_dim, n_head, 1, 0);
+        }
 
         attn = ggml_reshape_2d(ctx, attn, attn->ne[0] * attn->ne[1], attn->ne[2] * attn->ne[3]);
         attn = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate_pre));
@@ -1974,6 +2061,12 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
 
     // 3) Post-graph
     {
+        dec_post_n_blocks_ = n_blocks;
+#ifdef USUZUMI_USE_CUDA
+        dec_post_cuda_fused_ = using_cuda_ops_;
+#else
+        dec_post_cuda_fused_ = false;
+#endif
         const size_t sz = ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false);
         dec_post_mg_.ctx   = ggml_init({ sz, nullptr, true });
         dec_post_mg_.gf    = ggml_new_graph_custom(dec_post_mg_.ctx, 128, false);
@@ -1981,27 +2074,39 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
         ggml_context * ctx = dec_post_mg_.ctx;
         ggml_cgraph  * gf  = dec_post_mg_.gf;
 
-        ggml_tensor * post_stack = (n_blocks > 0)
-            ? ggml_view_3d(ctx, act_block_stack_, n_embd, n_blocks, 1, act_block_stack_->nb[1], act_block_stack_->nb[2], 0)
-            : nullptr;
-        ggml_tensor * cur_n = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, slice1(ctx, act_cur_), n_embd, 1, 1), 1e-6f);
-        ggml_tensor * states = post_stack ? ggml_concat(ctx, post_stack, cur_n, 1) : cur_n;
-        ggml_tensor * scores = ggml_mul_mat(ctx, states, model_.output_res_query);
-        scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt((float) n_embd), 0.0f);
-        ggml_tensor * cur = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states))), n_embd, 1);
-        cur = op_rms_norm(ctx, cur, model_.output_norm, hp.f_norm_rms_eps);
-        cur = ggml_mul_mat(ctx, model_.output, cur);
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
-        if (hp.f_final_logit_softcapping != 0.0f) {
-            const float cap = hp.f_final_logit_softcapping;
-            cur = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, cur, 1.0f / cap)), cap);
+        if (dec_post_cuda_fused_) {
+            // Fused CUDA Post-graph: depth-mix+output_norm runs via usuzumi_cuda_depth_mix_rmsnorm_1q into act_moe_in_,
+            // then this 1-node micrograph executes ONLY the LM-Head GEMV; greedy argmax runs via 1-kernel usuzumi_cuda_argmax_f32
+            // (eliminates 9 depth-mix/norm nodes + 5 softcap/unpad/argmax nodes & 4 MiB DRAM roundtrip per token!).
+            ggml_tensor * cur = ggml_mul_mat(ctx, model_.output, slice1(ctx, act_moe_in_));
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+            dec_post_mg_.out_logits = cur; // [n_vocab_padded, 1] raw pre-softcap logits
+            ggml_set_output(dec_post_mg_.out_logits);
+            ggml_build_forward_expand(gf, dec_post_mg_.out_logits);
+            dec_post_mg_.out_argmax = nullptr;
+        } else {
+            ggml_tensor * post_stack = (n_blocks > 0)
+                ? ggml_view_3d(ctx, act_block_stack_, n_embd, n_blocks, 1, act_block_stack_->nb[1], act_block_stack_->nb[2], 0)
+                : nullptr;
+            ggml_tensor * cur_n = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, slice1(ctx, act_cur_), n_embd, 1, 1), 1e-6f);
+            ggml_tensor * states = post_stack ? ggml_concat(ctx, post_stack, cur_n, 1) : cur_n;
+            ggml_tensor * scores = ggml_mul_mat(ctx, states, model_.output_res_query);
+            scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt((float) n_embd), 0.0f);
+            ggml_tensor * cur = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states))), n_embd, 1);
+            cur = op_rms_norm(ctx, cur, model_.output_norm, hp.f_norm_rms_eps);
+            cur = ggml_mul_mat(ctx, model_.output, cur);
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+            if (hp.f_final_logit_softcapping != 0.0f) {
+                const float cap = hp.f_final_logit_softcapping;
+                cur = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, cur, 1.0f / cap)), cap);
+            }
+            dec_post_mg_.out_logits = ggml_cont(ctx, ggml_view_1d(ctx, cur, hp.n_vocab_unpadded, 0));
+            ggml_set_output(dec_post_mg_.out_logits);
+            ggml_build_forward_expand(gf, dec_post_mg_.out_logits);
+            dec_post_mg_.out_argmax = ggml_argmax(ctx, dec_post_mg_.out_logits);
+            ggml_set_output(dec_post_mg_.out_argmax);
+            ggml_build_forward_expand(gf, dec_post_mg_.out_argmax);
         }
-        dec_post_mg_.out_logits = ggml_cont(ctx, ggml_view_1d(ctx, cur, hp.n_vocab_unpadded, 0));
-        ggml_set_output(dec_post_mg_.out_logits);
-        ggml_build_forward_expand(gf, dec_post_mg_.out_logits);
-        dec_post_mg_.out_argmax = ggml_argmax(ctx, dec_post_mg_.out_logits);
-        ggml_set_output(dec_post_mg_.out_argmax);
-        ggml_build_forward_expand(gf, dec_post_mg_.out_argmax);
         if (!ggml_gallocr_alloc_graph(dec_post_mg_.alloc, gf)) return false;
     }
 
@@ -2046,7 +2151,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
     const float active_theta = use_ced_dyn ? cfg_.ced_theta : 0.0f;
 
     const int32_t total_after = n_past_ + n_tokens;
-    const int32_t n_kv_f_view = pad_up(total_after, 256);
+    // Leave >=1 unused cell at n_kv_f_view-1 (mask=-inf) so Compact-Gather QSA tail padding never double-counts!
+    const int32_t n_kv_f_view = std::min(n_kv_full_, pad_up(total_after + 1, 256));
     const int32_t n_kv_s_view = std::min(n_kv_swa_, pad_up(total_after, 256));
 
     // Prepare host arrays once per chunk (1-token decode uses O(1) incremental H2D on Full-Attn mask/rel!)
@@ -2147,14 +2253,16 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
         if (dev_qsa_pool_idxs_ && dev_qsa_pool_mask_ && dev_qsa_tail_idxs_) {
             std::vector<int32_t> q_tidx(4);
             const int32_t group = qpos / 4;
+            const int32_t dummy_cell = (qpos < n_kv_f_view - 1) ? (n_kv_f_view - 1) : qpos;
             for (int32_t m = 0; m < 4; ++m) {
                 const int32_t rm = group * 4 + m;
-                q_tidx[(size_t) m] = (rm <= qpos) ? rm : qpos;
+                q_tidx[(size_t) m] = (rm <= qpos) ? rm : dummy_cell;
             }
             ggml_backend_tensor_set_async(backend_main_, dev_qsa_tail_idxs_, q_tidx.data(), 0, 4 * sizeof(int32_t));
             if (!inc_ok) {
+                std::vector<int32_t> dummy_tidx;
                 std::vector<ggml_fp16_t> q_pmask;
-                fill_qsa_host_inputs(1, n_kv_f_view, nullptr, q_pmask, q_tidx);
+                fill_qsa_host_inputs(1, n_kv_f_view, nullptr, q_pmask, dummy_tidx);
                 ggml_backend_tensor_set_async(backend_main_, dev_qsa_pool_mask_, q_pmask.data(), 0, q_pmask.size() * sizeof(ggml_fp16_t));
             } else {
                 // Only at most 2 pool entries change between qpos-1 and qpos (4 bytes H2D!)
@@ -2330,7 +2438,26 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                         return false;
                     }
                 }
+                if (dec_post_cuda_fused_) {
+                    if (!usuzumi_cuda_depth_mix_rmsnorm_1q(
+                            static_cast<const float *>(act_block_stack_->data), dec_post_n_blocks_,
+                            static_cast<const float *>(act_cur_->data),
+                            static_cast<const float *>(model_.output_res_query->data),
+                            static_cast<const float *>(model_.output_norm->data),
+                            (int32_t) n_embd, hp.f_norm_rms_eps,
+                            static_cast<float *>(act_ctrl_gate_->data),
+                            static_cast<float *>(act_moe_in_->data), cuda_stream_)) return false;
+                }
                 if (ggml_backend_graph_compute_async(backend_main_, dec_post_mg_.gf) != GGML_STATUS_SUCCESS) return false;
+                if (dec_post_cuda_fused_) {
+                    if (!usuzumi_cuda_argmax_f32(
+                            static_cast<const float *>(dec_post_mg_.out_logits->data),
+                            (int32_t) hp.n_vocab_unpadded,
+                            cuda_scratch_.d_prefill_sum,
+                            cuda_scratch_.d_batch_ids,
+                            cuda_scratch_.d_ids,
+                            cuda_stream_)) return false;
+                }
                 return true;
             };
 
@@ -2387,11 +2514,13 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                 const int ip = s_sched[v].ip;
                 const auto & L = model_.layers[ip];
 
-                // 1-layer-ahead async NVMe prefetch overlaps with current layer Attention compute!
-                if (cfg_.vram_cache_mib > 0 && v + 1 < (int) s_sched.size()) {
-                    const int next_ip = s_sched[v + 1].ip;
-                    for (int32_t peid : last_expert_ids_[v + 1]) {
-                        expert_cache_.prefetch_async(next_ip, peid);
+                // 2-layer-ahead async NVMe prefetch overlaps disk latency across 2 layers of GPU Attention+MoE!
+                if (cfg_.vram_cache_mib > 0) {
+                    for (int look = 1; look <= 2 && (v + look) < (int) s_sched.size(); ++look) {
+                        const int next_ip = s_sched[v + look].ip;
+                        for (int32_t peid : last_expert_ids_[v + look]) {
+                            expert_cache_.prefetch_async(next_ip, peid);
+                        }
                     }
                 }
 
@@ -2637,7 +2766,30 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
             }
 
             if (using_cuda_ops_) {
+#ifdef USUZUMI_USE_CUDA
+                if (dec_post_cuda_fused_) {
+                    if (!usuzumi_cuda_depth_mix_rmsnorm_1q(
+                            static_cast<const float *>(act_block_stack_->data), dec_post_n_blocks_,
+                            static_cast<const float *>(act_cur_->data),
+                            static_cast<const float *>(model_.output_res_query->data),
+                            static_cast<const float *>(model_.output_norm->data),
+                            (int32_t) n_embd, hp.f_norm_rms_eps,
+                            static_cast<float *>(act_ctrl_gate_->data),
+                            static_cast<float *>(act_moe_in_->data), cuda_stream_)) return false;
+                }
+#endif
                 ggml_backend_graph_compute_async(backend_main_, dec_post_mg_.gf);
+#ifdef USUZUMI_USE_CUDA
+                if (dec_post_cuda_fused_) {
+                    if (!usuzumi_cuda_argmax_f32(
+                            static_cast<const float *>(dec_post_mg_.out_logits->data),
+                            (int32_t) hp.n_vocab_unpadded,
+                            cuda_scratch_.d_prefill_sum,
+                            cuda_scratch_.d_batch_ids,
+                            cuda_scratch_.d_ids,
+                            cuda_stream_)) return false;
+                }
+#endif
                 ggml_backend_synchronize(backend_main_);
             } else {
                 ggml_backend_graph_compute(backend_main_, dec_post_mg_.gf);
@@ -2647,9 +2799,21 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
         if (out_logits) {
             out_logits->resize((size_t) hp.n_vocab_unpadded);
             ggml_backend_tensor_get(dec_post_mg_.out_logits, out_logits->data(), 0, (size_t) hp.n_vocab_unpadded * sizeof(float));
+            if (dec_post_cuda_fused_ && hp.f_final_logit_softcapping != 0.0f) {
+                const float cap = hp.f_final_logit_softcapping;
+                const float inv_cap = 1.0f / cap;
+                for (float & v : *out_logits) v = cap * std::tanh(v * inv_cap);
+            }
         }
         if (out_argmax) {
-            ggml_backend_tensor_get(dec_post_mg_.out_argmax, out_argmax, 0, sizeof(int32_t));
+#ifdef USUZUMI_USE_CUDA
+            if (dec_post_cuda_fused_) {
+                usuzumi_cuda_memcpy_d2h_sync(out_argmax, cuda_scratch_.d_ids, sizeof(int32_t), cuda_stream_);
+            } else
+#endif
+            {
+                ggml_backend_tensor_get(dec_post_mg_.out_argmax, out_argmax, 0, sizeof(int32_t));
+            }
         }
         auto t_end = Clock::now();
         if (cfg_.profile_ops) {
@@ -2935,12 +3099,10 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                 ? build_qsa_mask(ctx, gf, il, n_tokens, n_kv_f_view, qsa_feat, inp_k_idx, inp_mask,
                                  inp_qsa_pidx, inp_qsa_pmask, inp_qsa_tidx)
                 : nullptr;
-            ggml_tensor * attn = ggml_flash_attn_ext(ctx, Q_fa, K_fa, V_fa, qsa_mask ? qsa_mask : inp_mask,
-                                                     1.0f / std::sqrt((float) head_dim), 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(attn, zero_s);
-            ggml_flash_attn_ext_set_n_kv_max(attn, qsa_mask ? cfg_.qsa_budget : 0);
-            ggml_prec_set_acc(attn, GGML_PREC_F32);
-            ggml_flash_attn_ext_add_indexed_bias(attn, table, inp_rel);
+            ggml_tensor * attn = op_flash_or_std_attn(ctx, backend_main_, Q_fa, K_fa, V_fa,
+                                                      qsa_mask ? qsa_mask : inp_mask,
+                                                      table, inp_rel, zero_s, head_dim, n_head, n_tokens,
+                                                      qsa_mask ? cfg_.qsa_budget : 0);
 
             attn = ggml_reshape_2d(ctx, attn, attn->ne[0] * attn->ne[1], attn->ne[2] * attn->ne[3]);
             attn = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate_pre));
@@ -3073,7 +3235,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             expert_cache_.prefetch_async(ip, active_exps[p]);
                         }
                         ExpertSliceDevicePtrs ptrs[8];
-                        expert_cache_.resolve_experts(ip, active_exps.data() + c_start + sub, sub_cnt, cuda_stream_, ptrs);
+                        expert_cache_.resolve_experts(ip, active_exps.data() + c_start + sub, sub_cnt, cuda_stream_, ptrs, false);
                         for (int32_t j = 0; j < sub_cnt; ++j) {
                             const int32_t local_i = sub + j;
                             exp_to_local[active_exps[c_start + local_i]] = local_i;
@@ -3174,7 +3336,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             expert_cache_.prefetch_async(ip, active_exps[p]);
                         }
                         ExpertSliceDevicePtrs ptrs[8];
-                        expert_cache_.resolve_experts(ip, active_exps.data() + idx, cnt, cuda_stream_, ptrs);
+                        expert_cache_.resolve_experts(ip, active_exps.data() + idx, cnt, cuda_stream_, ptrs, false);
                         for (int32_t j = 0; j < cnt; ++j) {
                             int32_t e = active_exps[idx + j];
                             if (!usuzumi_cuda_prefill_expert_batch(
@@ -3319,7 +3481,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             expert_cache_.prefetch_async(ip, active_exps[p]);
                         }
                         ExpertSliceDevicePtrs ptrs[8];
-                        expert_cache_.resolve_experts(ip, active_exps.data() + c_start + sub, sub_cnt, nullptr, ptrs);
+                        expert_cache_.resolve_experts(ip, active_exps.data() + c_start + sub, sub_cnt, nullptr, ptrs, false);
                         for (int32_t j = 0; j < sub_cnt; ++j) {
                             const int32_t local_i = sub + j;
                             exp_to_local[active_exps[c_start + local_i]] = local_i;
@@ -3396,7 +3558,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             expert_cache_.prefetch_async(ip, active_exps[p]);
                         }
                         ExpertSliceDevicePtrs ptrs[8];
-                        expert_cache_.resolve_experts(ip, active_exps.data() + idx, cnt, nullptr, ptrs);
+                        expert_cache_.resolve_experts(ip, active_exps.data() + idx, cnt, nullptr, ptrs, false);
                         for (int32_t j = 0; j < cnt; ++j) {
                             int32_t e = active_exps[idx + j];
                             if (!cpu_moe_.moe_prefill_expert_batch(

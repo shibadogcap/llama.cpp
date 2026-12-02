@@ -1125,6 +1125,8 @@ void process_shaders() {
     string_to_spv("inkling2_depth_mix_f32",      "inkling2_depth_mix.comp",      {});
     string_to_spv("inkling2_loop_ctrl_down_f32", "inkling2_loop_ctrl_down.comp", {});
     string_to_spv("inkling2_loop_ctrl_up_f32",   "inkling2_loop_ctrl_up.comp",   {});
+    string_to_spv("inkling2_loop_ctrl_down_f16", "inkling2_loop_ctrl_down.comp", {{"W_F16", "1"}});
+    string_to_spv("inkling2_loop_ctrl_up_f16",   "inkling2_loop_ctrl_up.comp",   {{"W_F16", "1"}});
     string_to_spv("inkling2_short_conv_f32",     "inkling2_short_conv.comp",     {});
 
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

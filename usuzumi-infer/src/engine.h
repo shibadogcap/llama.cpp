@@ -252,6 +252,9 @@ private:
     };
     int32_t dec_layered_kv_f_ = 0;
     int32_t dec_layered_kv_s_ = 0;
+    int32_t dec_post_n_blocks_ = 0;
+    bool    dec_post_cuda_fused_ = false;
+    bool    supports_flash_attn_ = true;
     int32_t dec_mask_synced_pos_ = -1; // Last qpos synced into dev_mask_f_/dev_rel_f_/dev_qsa_pool_mask_ for O(1) incremental H2D!
     ggml_context * dec_inp_ctx_ = nullptr;
     ggml_backend_buffer_t dec_inp_buf_ = nullptr;
@@ -320,6 +323,18 @@ private:
                                  ggml_tensor * qsa_feat, ggml_tensor * k_idx_f, ggml_tensor * base_mask_f,
                                  ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                                  bool use_prepooled = false) const;
+    struct QsaCompactAttn {
+        ggml_tensor * K_fa   = nullptr; // [head_dim, M, n_head_kv, 1] F16
+        ggml_tensor * V_fa   = nullptr; // [head_dim, M, n_head_kv, 1] F16
+        ggml_tensor * mask_c = nullptr; // [M, 1] F16
+        ggml_tensor * rel_c  = nullptr; // [M, 1] I32
+    };
+    bool build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf, int il, int32_t n_kv_f_view,
+                                int64_t head_dim, int64_t n_head_kv,
+                                ggml_tensor * qsa_feat, ggml_tensor * k_idx_f,
+                                ggml_tensor * base_mask_f, ggml_tensor * base_rel_f,
+                                ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                                QsaCompactAttn & out) const;
 
     // Native GPU chunked staging buffers for streaming MMQ/DP4A tiled GEMM Prefill (CUDA/Vulkan/Metal)
     // and native non-CUDA GPU (Vulkan/Metal iGPU) Decode without CPU bounce!

@@ -89,16 +89,23 @@ __global__ void ced_router_gemv32_kernel(
             }
         } else if constexpr (WTYPE == GGML_TYPE_F16) {
             const half * we = static_cast<const half *>(W_raw) + (size_t) e * n_embd;
-            #pragma unroll 4
-            for (int k = lane * 4; k < n_embd; k += 128) {
-                const float2 h4 = *reinterpret_cast<const float2*>(we + k);
-                const half2 a = *reinterpret_cast<const half2*>(&h4.x);
-                const half2 b = *reinterpret_cast<const half2*>(&h4.y);
-                const float4 xv = *reinterpret_cast<const float4*>(s_x + k);
-                acc = fmaf(__half2float(a.x), xv.x, acc);
-                acc = fmaf(__half2float(a.y), xv.y, acc);
-                acc = fmaf(__half2float(b.x), xv.z, acc);
-                acc = fmaf(__half2float(b.y), xv.w, acc);
+            #pragma unroll 2
+            for (int k = lane * 8; k < n_embd; k += 256) {
+                const uint4 u = *reinterpret_cast<const uint4*>(we + k);
+                const half2 h0 = *reinterpret_cast<const half2*>(&u.x);
+                const half2 h1 = *reinterpret_cast<const half2*>(&u.y);
+                const half2 h2 = *reinterpret_cast<const half2*>(&u.z);
+                const half2 h3 = *reinterpret_cast<const half2*>(&u.w);
+                const float4 x0 = *reinterpret_cast<const float4*>(s_x + k);
+                const float4 x1 = *reinterpret_cast<const float4*>(s_x + k + 4);
+                acc = fmaf(__half2float(h0.x), x0.x, acc);
+                acc = fmaf(__half2float(h0.y), x0.y, acc);
+                acc = fmaf(__half2float(h1.x), x0.z, acc);
+                acc = fmaf(__half2float(h1.y), x0.w, acc);
+                acc = fmaf(__half2float(h2.x), x1.x, acc);
+                acc = fmaf(__half2float(h2.y), x1.y, acc);
+                acc = fmaf(__half2float(h3.x), x1.z, acc);
+                acc = fmaf(__half2float(h3.y), x1.w, acc);
             }
         } else if constexpr (WTYPE == GGML_TYPE_BF16) {
             const __nv_bfloat16 * we = static_cast<const __nv_bfloat16 *>(W_raw) + (size_t) e * n_embd;
@@ -137,7 +144,7 @@ __global__ void ced_router_gemv32_kernel(
     }
 }
 
-// Fast 4-warp (128-thread = 1 thread per expert!) Top-K + CED selector (~2.5 us/layer!)
+// Ultra-fast 1-warp (32-thread, 0 __syncthreads(), 0 shared memory!) Top-K + CED selector (~1.8 us/layer!)
 __global__ void ced_router_select4w_kernel(
     const float * __restrict__ g_probs,
     const float * __restrict__ g_scores,
@@ -149,27 +156,40 @@ __global__ void ced_router_select4w_kernel(
     int32_t * __restrict__ out_ids,
     float   * __restrict__ out_weights
 ) {
-    __shared__ float s_wv[4];
-    __shared__ int   s_wi[4];
-    __shared__ int   s_best_i;
+    const int lane = threadIdx.x; // 0..31
 
-    const int tid  = threadIdx.x; // 0..127
-    const int wid  = tid >> 5;    // 0..3
-    const int lane = tid & 31;    // 0..31
-
-    // Supports up to 256 experts (1 per thread for n_expert <= 128, 2 for <= 256)
-    float v0 = (tid < n_expert) ? g_scores[tid] : -1e30f;
-    int   i0 = (tid < n_expert) ? tid : -1;
-    float v1 = (tid + 128 < n_expert) ? g_scores[tid + 128] : -1e30f;
-    int   i1 = (tid + 128 < n_expert) ? (tid + 128) : -1;
+    float v[8];
+    int   id[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int e = lane + j * 32;
+        if (e < n_expert) {
+            v[j]  = g_scores[e];
+            id[j] = e;
+        } else {
+            v[j]  = -1e30f;
+            id[j] = -1;
+        }
+    }
 
     const int k_sel = (native_k > k_exec) ? native_k : k_exec;
+    const int n_chunks = (n_expert <= 128) ? 4 : 8;
     int   top_id[16];
     float top_p[16];
 
     for (int k = 0; k < k_sel; ++k) {
-        float bv = (v1 > v0) ? v1 : v0;
-        int   bi = (v1 > v0) ? i1 : i0;
+        float bv = v[0];
+        int   bi = id[0];
+        if (v[1] > bv || (v[1] == bv && id[1] < bi)) { bv = v[1]; bi = id[1]; }
+        if (v[2] > bv || (v[2] == bv && id[2] < bi)) { bv = v[2]; bi = id[2]; }
+        if (v[3] > bv || (v[3] == bv && id[3] < bi)) { bv = v[3]; bi = id[3]; }
+        if (n_chunks > 4) {
+            #pragma unroll
+            for (int j = 4; j < 8; ++j) {
+                if (v[j] > bv || (v[j] == bv && id[j] < bi)) { bv = v[j]; bi = id[j]; }
+            }
+        }
+        // Single-warp butterfly reduction: every lane receives identical (bv, bi) with ZERO __syncthreads()!
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xffffffff, bv, off);
@@ -177,28 +197,22 @@ __global__ void ced_router_select4w_kernel(
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) {
-            s_wv[wid] = bv;
-            s_wi[wid] = bi;
+            top_id[k] = bi;
+            top_p[k]  = (bi >= 0) ? g_probs[bi] : 0.0f;
         }
-        __syncthreads();
-        if (tid == 0) {
-            float gb = s_wv[0];
-            int   gi = s_wi[0];
+        if (id[0] == bi) v[0] = -1e30f;
+        if (id[1] == bi) v[1] = -1e30f;
+        if (id[2] == bi) v[2] = -1e30f;
+        if (id[3] == bi) v[3] = -1e30f;
+        if (n_chunks > 4) {
             #pragma unroll
-            for (int w = 1; w < 4; ++w) {
-                if (s_wv[w] > gb || (s_wv[w] == gb && s_wi[w] < gi)) { gb = s_wv[w]; gi = s_wi[w]; }
+            for (int j = 4; j < 8; ++j) {
+                if (id[j] == bi) v[j] = -1e30f;
             }
-            s_best_i = gi;
-            top_id[k] = gi;
-            top_p[k]  = (gi >= 0) ? g_probs[gi] : 0.0f;
         }
-        __syncthreads();
-        const int picked = s_best_i;
-        if (i0 == picked) v0 = -1e30f;
-        if (i1 == picked) v1 = -1e30f;
     }
 
-    if (tid == 0) {
+    if (lane == 0) {
         float sum_nat = 1e-20f;
         for (int k = 0; k < k_sel; ++k) sum_nat += top_p[k];
         float p_cum = 0.0f;
@@ -268,16 +282,23 @@ __global__ void ced_router_1pass_kernel(
             }
         } else if constexpr (WTYPE == GGML_TYPE_F16) {
             const half * we = static_cast<const half *>(W_raw) + (size_t) e * n_embd;
-            #pragma unroll 4
-            for (int k = lane * 4; k < n_embd; k += 128) {
-                const float2 h4 = *reinterpret_cast<const float2*>(we + k);
-                const half2 a = *reinterpret_cast<const half2*>(&h4.x);
-                const half2 b = *reinterpret_cast<const half2*>(&h4.y);
-                const float4 xv = *reinterpret_cast<const float4*>(s_x + k);
-                acc = fmaf(__half2float(a.x), xv.x, acc);
-                acc = fmaf(__half2float(a.y), xv.y, acc);
-                acc = fmaf(__half2float(b.x), xv.z, acc);
-                acc = fmaf(__half2float(b.y), xv.w, acc);
+            #pragma unroll 2
+            for (int k = lane * 8; k < n_embd; k += 256) {
+                const uint4 u = *reinterpret_cast<const uint4*>(we + k);
+                const half2 h0 = *reinterpret_cast<const half2*>(&u.x);
+                const half2 h1 = *reinterpret_cast<const half2*>(&u.y);
+                const half2 h2 = *reinterpret_cast<const half2*>(&u.z);
+                const half2 h3 = *reinterpret_cast<const half2*>(&u.w);
+                const float4 x0 = *reinterpret_cast<const float4*>(s_x + k);
+                const float4 x1 = *reinterpret_cast<const float4*>(s_x + k + 4);
+                acc = fmaf(__half2float(h0.x), x0.x, acc);
+                acc = fmaf(__half2float(h0.y), x0.y, acc);
+                acc = fmaf(__half2float(h1.x), x0.z, acc);
+                acc = fmaf(__half2float(h1.y), x0.w, acc);
+                acc = fmaf(__half2float(h2.x), x1.x, acc);
+                acc = fmaf(__half2float(h2.y), x1.y, acc);
+                acc = fmaf(__half2float(h3.x), x1.z, acc);
+                acc = fmaf(__half2float(h3.y), x1.w, acc);
             }
         } else if constexpr (WTYPE == GGML_TYPE_BF16) {
             const __nv_bfloat16 * we = static_cast<const __nv_bfloat16 *>(W_raw) + (size_t) e * n_embd;
@@ -904,7 +925,7 @@ bool usuzumi_cuda_ced_router(
             std::fprintf(stderr, "[usuzumi-cuda] unsupported router dtype %s\n", ggml_type_name(w_type));
             return false;
     }
-    ced_router_select4w_kernel<<<1, 128, 0, stream>>>(
+    ced_router_select4w_kernel<<<1, 32, 0, stream>>>(
         scratch.d_probs, scratch.d_scores, n_expert, native_k, k_exec, ced_theta, weights_scale,
         scratch.d_ids, scratch.d_weights);
 
@@ -1721,6 +1742,115 @@ bool usuzumi_cuda_loop_ctrl_rmsnorm_f16_multi(
         d_cur_all, cur_stride, d_msg_all, d_gate_buf, ptrs, n_embd, rank, d_out_all, d_pre_norm_0);
     rmsnorm_multi_f32_kernel<<<n_ctrl, 256, 0, stream>>>(
         d_out_all, ptrs, n_embd, rms_eps);
+    return true;
+}
+
+// Stage 1: 256 CTAs x 256 threads scan logits[0..n-1] via float4 (128-bit) loads -> 256 block winners (~12 us!)
+__global__ void argmax_f32_stage1_kernel(
+    const float * __restrict__ x,
+    int n,
+    float   * __restrict__ b_vals,
+    int32_t * __restrict__ b_idxs
+) {
+    const int tid = threadIdx.x;
+    const int gid = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+
+    float   bv = -1e38f;
+    int32_t bi = 0;
+
+    const int n4 = n >> 2;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    for (int i = gid; i < n4; i += stride) {
+        const float4 v = x4[i];
+        const int base = i << 2;
+        if (v.x > bv) { bv = v.x; bi = base; }
+        if (v.y > bv) { bv = v.y; bi = base + 1; }
+        if (v.z > bv) { bv = v.z; bi = base + 2; }
+        if (v.w > bv) { bv = v.w; bi = base + 3; }
+    }
+    if (blockIdx.x == 0) {
+        for (int i = (n4 << 2) + tid; i < n; i += blockDim.x) {
+            const float v = x[i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float   ov = __shfl_down_sync(0xffffffff, bv, off);
+        int32_t oi = __shfl_down_sync(0xffffffff, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float   sw_v[8];
+    __shared__ int32_t sw_i[8];
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) { sw_v[wid] = bv; sw_i[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        bv = (lane < 8) ? sw_v[lane] : -1e38f;
+        bi = (lane < 8) ? sw_i[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float   ov = __shfl_down_sync(0xffffffff, bv, off);
+            int32_t oi = __shfl_down_sync(0xffffffff, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            b_vals[blockIdx.x] = bv;
+            b_idxs[blockIdx.x] = bi;
+        }
+    }
+}
+
+__global__ void argmax_f32_stage2_kernel(
+    const float   * __restrict__ b_vals,
+    const int32_t * __restrict__ b_idxs,
+    int n_blocks,
+    int32_t * __restrict__ out_idx
+) {
+    const int tid = threadIdx.x;
+    float   bv = (tid < n_blocks) ? b_vals[tid] : -1e38f;
+    int32_t bi = (tid < n_blocks) ? b_idxs[tid] : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float   ov = __shfl_down_sync(0xffffffff, bv, off);
+        int32_t oi = __shfl_down_sync(0xffffffff, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float   sw_v[8];
+    __shared__ int32_t sw_i[8];
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) { sw_v[wid] = bv; sw_i[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        bv = (lane < 8) ? sw_v[lane] : -1e38f;
+        bi = (lane < 8) ? sw_i[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float   ov = __shfl_down_sync(0xffffffff, bv, off);
+            int32_t oi = __shfl_down_sync(0xffffffff, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) out_idx[0] = bi;
+    }
+}
+
+bool usuzumi_cuda_argmax_f32(
+    const float * d_logits,
+    int32_t       n,
+    float       * d_tmp_vals,
+    int32_t     * d_tmp_idxs,
+    int32_t     * d_out_idx,
+    void        * cuda_stream
+) {
+    if (!d_logits || n <= 0 || !d_tmp_vals || !d_tmp_idxs || !d_out_idx) return false;
+    cudaStream_t stream = (cudaStream_t) cuda_stream;
+    constexpr int NB = 256;
+    argmax_f32_stage1_kernel<<<NB, 256, 0, stream>>>(d_logits, n, d_tmp_vals, d_tmp_idxs);
+    argmax_f32_stage2_kernel<<<1, 256, 0, stream>>>(d_tmp_vals, d_tmp_idxs, NB, d_out_idx);
     return true;
 }
 

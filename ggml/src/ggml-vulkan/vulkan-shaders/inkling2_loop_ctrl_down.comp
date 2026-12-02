@@ -2,13 +2,19 @@
 
 #include "types.glsl"
 
-// Fused Inkling2 Loop Controller Down projection:
+// Fused Inkling2 Loop Controller Down projection (supports both F32 and packed F16 weights via W_F16):
 //   gate[t, r] = rms_norm(cur[t]) . wd[r, 0:n] + rms_norm(msg[t]) . wd[r, n:2n]
 // One workgroup (256 threads) per (rank row r, token t).
+// Uses unpackHalf2x16 on uint storage when W_F16 is defined so it runs on 100% of Vulkan GPUs
+// without requiring GL_EXT_shader_16bit_storage!
 
 layout (binding = 0) readonly  buffer CurBuf  { float data_cur[]; };
 layout (binding = 1) readonly  buffer MsgBuf  { float data_msg[]; };
+#ifdef W_F16
+layout (binding = 2) readonly  buffer WdBuf   { uint  data_wd[]; };
+#else
 layout (binding = 2) readonly  buffer WdBuf   { float data_wd[]; };
+#endif
 layout (binding = 3) writeonly buffer GateBuf { float data_gate[]; };
 
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -17,7 +23,7 @@ layout (push_constant) uniform parameter {
     uint32_t n;
     uint32_t cur_s1;
     uint32_t msg_s1;
-    uint32_t w_s1;
+    uint32_t w_s1;    // in elements (floats for F32, halfs for F16)
     uint32_t gate_s1;
     float eps;
 } p;
@@ -41,14 +47,32 @@ void main() {
     float ddx = 0.0;
     float ddy = 0.0;
 
+#ifdef W_F16
+    const uint32_t n2   = p.n >> 1u;
+    const uint32_t w2   = w_off >> 1u;
+    for (uint32_t i2 = tid; i2 < n2; i2 += 256u) {
+        const uint32_t i = i2 << 1u;
+        const float c0 = data_cur[c_off + i];
+        const float c1 = data_cur[c_off + i + 1u];
+        const float m0 = data_msg[m_off + i];
+        const float m1 = data_msg[m_off + i + 1u];
+        const vec2 wx = unpackHalf2x16(data_wd[w2 + i2]);
+        const vec2 wy = unpackHalf2x16(data_wd[w2 + n2 + i2]);
+        ssx = fma(c0, c0, fma(c1, c1, ssx));
+        ssy = fma(m0, m0, fma(m1, m1, ssy));
+        ddx = fma(wx.x, c0, fma(wx.y, c1, ddx));
+        ddy = fma(wy.x, m0, fma(wy.y, m1, ddy));
+    }
+#else
     for (uint32_t i = tid; i < p.n; i += 256u) {
         const float c = data_cur[c_off + i];
         const float m = data_msg[m_off + i];
-        ssx += c * c;
-        ssy += m * m;
-        ddx += data_wd[w_off + i] * c;
-        ddy += data_wd[w_off + p.n + i] * m;
+        ssx = fma(c, c, ssx);
+        ssy = fma(m, m, ssy);
+        ddx = fma(data_wd[w_off + i], c, ddx);
+        ddy = fma(data_wd[w_off + p.n + i], m, ddy);
     }
+#endif
 
     s_ssx[tid] = ssx;
     s_ssy[tid] = ssy;

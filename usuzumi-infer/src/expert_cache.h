@@ -63,11 +63,14 @@ public:
 
     // Resolve k_exec experts onto target device pointers (VRAM in CUDA mode, aligned RAM in CPU mode).
     // Sentinel expert_id < 0 is skipped with ZERO disk I/O, ZERO DMA, and ZERO eviction!
+    // When allow_evict_promote == false (Prefill), hits use Tier-1 zero-copy while misses use scratch
+    // without evicting hot Decode experts from Tier-1 (eliminates Prefill Cold-Start Cache Pollution!).
     void resolve_experts(int32_t phys_layer,
                          const int32_t * expert_ids,
                          int32_t k_exec,
                          void * cuda_stream,
-                         ExpertSliceDevicePtrs * out_ptrs);
+                         ExpertSliceDevicePtrs * out_ptrs,
+                         bool allow_evict_promote = true);
 
     // Hybrid GPU+CPU miss execution (Strata-style zero-eviction host compute for cold experts on 4-8 GB GPUs!):
     // Resolves Tier-1 VRAM hits into `out_gpu_ptrs`, and Tier-1 misses into HOST RAM pointers `out_cpu_ptrs`

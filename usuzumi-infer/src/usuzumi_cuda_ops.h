@@ -225,6 +225,16 @@ bool usuzumi_cuda_loop_ctrl_rmsnorm_f16_multi(
     void        * cuda_stream,
     float       * d_pre_norm_0 = nullptr); // optional [n_embd] pre-norm copy of ctrl 0 (for QSA v3!)
 
+// Fast 2-stage GPU argmax for LM-Head logits [0..n-1] (eliminates softcap+unpad+argmax 5-kernel 4MiB DRAM roundtrip!)
+// Mathematically exact since tanh(x/cap)*cap is strictly increasing.
+bool usuzumi_cuda_argmax_f32(
+    const float * d_logits,
+    int32_t       n,
+    float       * d_tmp_vals, // >= 256 floats
+    int32_t     * d_tmp_idxs, // >= 256 int32s
+    int32_t     * d_out_idx,  // [1] int32 on device
+    void        * cuda_stream);
+
 // Super CUDA Graph helpers (captures entire 48L Attention + Evolved CED-MoE + LM-Head into 1 cudaGraphLaunch!)
 void   usuzumi_cuda_disable_ggml_graph_for(void * ggml_backend, const void * first_node_ptr);
 bool   usuzumi_cuda_graph_begin_capture(void * stream);

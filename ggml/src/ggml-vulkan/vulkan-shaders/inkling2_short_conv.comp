@@ -5,6 +5,7 @@
 // Fused Inkling2 ShortConv (static + optional dynamic per-head taps + scale + optional residual add + state update):
 //   Matches ggml-cuda/inkling2.cu `short_conv_f32` bit-for-bit, including safe in-place state update (past == state
 //   for single-run decode Ts <= 8, since each thread reads its own past[c, s] completely into registers before writing!).
+//   Includes specialized zero-overhead register-only K == 4 fast path (Inkling2's native kernel width!).
 
 layout (binding = 0) readonly  buffer PastBuf  { float data_past[]; };
 layout (binding = 1) readonly  buffer CurBuf   { float data_cur[]; };
@@ -46,15 +47,69 @@ void main() {
 
     const uint32_t K  = p.K;
     const uint32_t K1 = K - 1u;
+    const uint32_t n_runs = (p.Ts + p.run_len - 1u) / p.run_len;
+    const uint32_t total_runs = p.S * n_runs;
+    const uint32_t ch_per_head = (p.has_dyn != 0u && p.n_heads > 0u) ? (p.C / p.n_heads) : 1u;
+
+    // Specialized register-only K == 4 fast path (0 array indexing, 0 zero-multiply iterations!)
+    if (K == 4u) {
+        const uint32_t w_base = c * 4u;
+        const float w0 = data_w[w_base + 0u];
+        const float w1 = data_w[w_base + 1u];
+        const float w2 = data_w[w_base + 2u];
+        const float w3 = data_w[w_base + 3u];
+        const uint32_t dyn_h_off = (p.has_dyn != 0u) ? ((c / ch_per_head) * 4u) : 0u;
+
+        for (uint32_t r = gl_WorkGroupID.y; r < total_runs; r += gl_NumWorkGroups.y) {
+            const uint32_t s  = r / n_runs;
+            const uint32_t t0 = (r - s * n_runs) * p.run_len;
+            const uint32_t t1 = min(t0 + p.run_len, p.Ts);
+
+            const uint32_t pc_off = c * p.past_s1 + s * p.past_s2;
+            const uint32_t xc_off = s * p.Ts * p.C + c;
+
+            float x0 = (t0 < 3u) ? data_past[pc_off + t0]      : data_cur[xc_off + (t0 - 3u) * p.C];
+            float x1 = (t0 < 2u) ? data_past[pc_off + t0 + 1u] : data_cur[xc_off + (t0 - 2u) * p.C];
+            float x2 = (t0 < 1u) ? data_past[pc_off + t0 + 2u] : data_cur[xc_off + (t0 - 1u) * p.C];
+
+            for (uint32_t ts = t0; ts < t1; ++ts) {
+                const uint32_t t = s * p.Ts + ts;
+                const float x3 = data_cur[xc_off + ts * p.C];
+
+                float y = fma(x0, w0, fma(x1, w1, fma(x2, w2, x3 * w3)));
+                if (p.has_dyn != 0u) {
+                    const uint32_t d_off = t * p.dyn_s1 + dyn_h_off;
+                    y = fma(x3, data_dyn[d_off + 0u],
+                        fma(x2, data_dyn[d_off + 1u],
+                        fma(x1, data_dyn[d_off + 2u],
+                        fma(x0, data_dyn[d_off + 3u], y))));
+                }
+
+                float o = fma(p.scale, x3 + y, p.bias);
+                if (p.has_res != 0u) {
+                    o += data_res[t * p.C + c];
+                }
+                data_dst[t * p.C + c] = o;
+
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+
+                if (ts + p.kw >= p.Ts) {
+                    const uint32_t st_off = (p.Ts - 1u - ts) * p.state_slot_s + c * p.state_ch_s + s * p.state_seq_s;
+                    data_state[st_off + 0u] = x0;
+                    data_state[st_off + 1u] = x1;
+                    data_state[st_off + 2u] = x2;
+                }
+            }
+        }
+        return;
+    }
 
     float w[MAX_K];
     for (uint32_t m = 0u; m < MAX_K; ++m) {
         w[m] = (m >= MAX_K - K) ? data_w[c * K + (m - (MAX_K - K))] : 0.0;
     }
-
-    const uint32_t n_runs = (p.Ts + p.run_len - 1u) / p.run_len;
-    const uint32_t total_runs = p.S * n_runs;
-    const uint32_t ch_per_head = (p.has_dyn != 0u && p.n_heads > 0u) ? (p.C / p.n_heads) : 1u;
 
     for (uint32_t r = gl_WorkGroupID.y; r < total_runs; r += gl_NumWorkGroups.y) {
         const uint32_t s  = r / n_runs;

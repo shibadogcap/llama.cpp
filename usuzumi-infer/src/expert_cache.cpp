@@ -157,6 +157,7 @@ bool ThreeTierExpertCache::init(const InklingModel * model,
 
         const size_t t1_bytes = (size_t) bk.n_t1 * bk.slot_stride;
         const size_t t2_bytes = (size_t) bk.n_t2 * bk.slot_stride;
+        (void) t2_bytes;
 
 #ifdef USUZUMI_USE_CUDA
         if (use_cuda_) {
@@ -340,15 +341,15 @@ void ThreeTierExpertCache::resolve_experts(int32_t phys_layer,
                                            const int32_t * expert_ids,
                                            int32_t k_exec,
                                            void * cuda_stream,
-                                           ExpertSliceDevicePtrs * out_ptrs) {
-    const auto & hp = model_->hp();
-    const bool is_core = (phys_layer >= hp.core_start && phys_layer < hp.core_end);
+                                           ExpertSliceDevicePtrs * out_ptrs,
+                                           bool allow_evict_promote) {
     auto & bk = buckets_[layer_bucket_[phys_layer]];
     int32_t scratch_used = 0;
 
     int32_t pinned_t1[N_SCRATCH_SLOTS], n_pinned_t1 = 0;
     int32_t pinned_t2[N_SCRATCH_SLOTS], n_pinned_t2 = 0;
     bool did_async_dma = false;
+    (void) did_async_dma;
 
     for (int32_t k = 0; k < k_exec; ++k) {
         const int32_t eid = expert_ids[k];
@@ -398,7 +399,9 @@ void ThreeTierExpertCache::resolve_experts(int32_t phys_layer,
             stats_.tier3_nvme_hits++;
             const auto & L = model_->layers[phys_layer];
             stats_.nvme_bytes_read += L.gate_up_expert_bytes + L.down_expert_bytes;
-            const bool promote = (bk.n_t1 > 0) && ((int32_t) bk.t1_map.size() < bk.n_t1 || is_core || freq >= 2);
+            const bool has_free = (int32_t) bk.t1_map.size() < bk.n_t1;
+            // Require freq >= 2 before evicting an existing Tier-1 resident (prevents 1-shot experts from thrashing Tier-1!).
+            const bool promote = (bk.n_t1 > 0) && (has_free || (allow_evict_promote && (freq >= 2)));
             int32_t new_slot = -1;
             uint8_t * dst = nullptr;
             size_t doff = bk.down_offset;
@@ -494,7 +497,9 @@ void ThreeTierExpertCache::resolve_experts(int32_t phys_layer,
         size_t vdoff = bk.down_offset;
         {
             std::lock_guard<std::mutex> lk(io_mu_);
-            const bool promote = (bk.n_t1 > 0) && ((int32_t) bk.t1_map.size() < bk.n_t1 || is_core || freq >= 2);
+            const bool has_free = (int32_t) bk.t1_map.size() < bk.n_t1;
+            // Require freq >= 2 before evicting an existing Tier-1 resident (prevents 1-shot experts from thrashing Tier-1!).
+            const bool promote = (bk.n_t1 > 0) && (has_free || (allow_evict_promote && (freq >= 2)));
             int32_t vslot = promote ? alloc_slot_locked(bk.t1_meta, bk.t1_map, true) : -1;
             if (vslot >= 0) {
                 bk.t1_meta[vslot].key = key;
@@ -635,9 +640,9 @@ void ThreeTierExpertCache::resolve_experts_hybrid(int32_t phys_layer,
             if (bk.n_t1 > 0 && (int32_t) bk.t1_map.size() < bk.n_t1) {
                 int32_t vslot = alloc_slot_locked(bk.t1_meta, bk.t1_map, false);
                 if (vslot >= 0) {
+#ifdef USUZUMI_USE_CUDA
                     const auto & L = model_->layers[phys_layer];
                     uint8_t * vdst = bk.t1_pool + (size_t) vslot * bk.slot_stride;
-#ifdef USUZUMI_USE_CUDA
                     cudaMemcpy(vdst, host_ptr, (size_t) L.gate_up_expert_bytes, cudaMemcpyHostToDevice);
                     cudaMemcpy(vdst + bk.down_offset, host_ptr + bk.down_offset, (size_t) L.down_expert_bytes, cudaMemcpyHostToDevice);
 #endif
