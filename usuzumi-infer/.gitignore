@@ -1,0 +1,15 @@
+build/
+build_*/
+*.log
+*.spv
+*.nsys-rep
+*.sqlite
+bench_*.sh
+diag_*.sh
+prof_*.sh
+test_pi_*.sh
+test_qsa_*.sh
+test_s4_*.sh
+test_spec_*.sh
+test_vision_*.sh
+.DS_Store
