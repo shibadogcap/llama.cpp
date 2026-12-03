@@ -60,7 +60,8 @@ bool usuzumi_cuda_ced_router(
     CudaRouterScratch & scratch,
     void        * cuda_stream,
     int32_t     * out_h_ids,
-    float       * out_h_weights);
+    float       * out_h_weights,
+    const float * d_dn_scale = nullptr); // optional [n_expert] F32 per-expert down scale (e.g. NVFP4)
 
 // Batch 1-Pass Fused CED Router for Prefill (n_tokens in ONE kernel launch + ONE pinned D2H sync!)
 bool usuzumi_cuda_ced_router_batch(
@@ -78,7 +79,8 @@ bool usuzumi_cuda_ced_router_batch(
     CudaRouterScratch & scratch,
     void        * cuda_stream,
     int32_t     * out_h_ids,      // [n_tokens * k_exec]
-    float       * out_h_weights); // [n_tokens * k_exec]
+    float       * out_h_weights,  // [n_tokens * k_exec]
+    const float * d_dn_scale = nullptr); // optional [n_expert] F32 per-expert down scale (e.g. NVFP4)
 
 // Fused MoE Decode (with host-resolved pointers: 3-tier streamed or hybrid GPU+CPU!)
 // Directly outputs Q8_1 from gate_up_situ (eliminates intermediate F32 buffer & 2nd quantize kernel!).

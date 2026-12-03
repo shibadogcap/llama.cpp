@@ -72,6 +72,9 @@ public:
     ggml_tensor * gpu_dn_tensor(int32_t phys_layer) const {
         return gpu_tier1_mode_ ? gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]].dn_tensor : nullptr;
     }
+    ggml_tensor * gpu_dn_scale_ones(int32_t phys_layer) const {
+        return gpu_tier1_mode_ ? gpu_buckets_[(size_t) layer_gpu_bucket_[phys_layer]].dn_scale_ones : nullptr;
+    }
 
     // Resolve k_exec experts to GPU Tier-1 slot indices [0..n_t1+7] (or -1 if expert_ids[k] < 0).
     // Tier-1 hits return slot index immediately with ZERO bytes copied!
@@ -187,6 +190,7 @@ private:
         int32_t   n_total  = 0; // n_t1 + N_SCRATCH_SLOTS
         ggml_tensor * gu_tensor = nullptr;
         ggml_tensor * dn_tensor = nullptr;
+        ggml_tensor * dn_scale_ones = nullptr; // [1] F32 = 1.0f for NVFP4 ggml_mul_mat_id_ext (real scale folded into wts)
         std::vector<SlotMeta> t1_meta;
         std::unordered_map<uint64_t, int32_t> t1_map;
     };

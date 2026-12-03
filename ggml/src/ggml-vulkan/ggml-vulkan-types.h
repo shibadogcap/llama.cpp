@@ -1029,6 +1029,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_loop_ctrl_down_f16;
     vk_pipeline pipeline_inkling2_loop_ctrl_up_f16;
     vk_pipeline pipeline_inkling2_short_conv_f32;
+    vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;

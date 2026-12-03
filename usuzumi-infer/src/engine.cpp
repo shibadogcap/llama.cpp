@@ -587,6 +587,8 @@ bool InklingEngine::alloc_kv_and_conv_states() {
     for (int il = 0; il < hp.n_layer; ++il) max_head = std::max<int64_t>(max_head, hp.head(il));
     zero_sinks_t_ = ggml_new_tensor_1d(state_ctx_, GGML_TYPE_F32, max_head);
     ggml_set_name(zero_sinks_t_, "zero_sinks");
+    unit_scale_t_ = ggml_new_tensor_1d(state_ctx_, GGML_TYPE_F32, std::max<int64_t>(128, hp.n_expert));
+    ggml_set_name(unit_scale_t_, "unit_scale");
 
     state_buf_ = ggml_backend_alloc_ctx_tensors(state_ctx_, backend_main_);
     if (!state_buf_) {
@@ -607,6 +609,10 @@ void InklingEngine::reset_state() {
     dec_mask_synced_pos_ = -1;
     if (state_buf_) {
         ggml_backend_buffer_clear(state_buf_, 0);
+    }
+    if (unit_scale_t_) {
+        std::vector<float> ones((size_t) ggml_nelements(unit_scale_t_), 1.0f);
+        ggml_backend_tensor_set(unit_scale_t_, ones.data(), 0, ones.size() * sizeof(float));
     }
     if (qsa_k_buf_) {
         ggml_backend_buffer_clear(qsa_k_buf_, 0);
@@ -1087,14 +1093,24 @@ bool InklingEngine::build_qsa_compact_attn(ggml_context * ctx, ggml_cgraph * gf,
     return true;
 }
 
+static inline void zero_stage_tail(ggml_context * c, ggml_backend_buffer_t buf, size_t used_bytes) {
+    static const uint8_t kZero4K[4096] = {};
+    ggml_tensor * tail = ggml_new_tensor_1d(c, GGML_TYPE_I8, sizeof(kZero4K));
+    tail->buffer = buf;
+    tail->data   = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf)) + used_bytes;
+    ggml_backend_tensor_set(tail, kZero4K, 0, sizeof(kZero4K));
+}
+
 bool InklingEngine::ensure_gpu_stage_buffers(int32_t n_exps_needed) {
     uint64_t max_gu = 0, max_dn = 0;
     for (const auto & L : model_.layers) {
         max_gu = std::max(max_gu, L.gate_up_expert_bytes);
         max_dn = std::max(max_dn, L.down_expert_bytes);
     }
-    const size_t need_gu = (size_t) n_exps_needed * max_gu;
-    const size_t need_dn = (size_t) n_exps_needed * max_dn;
+    // +64 KiB tail guard for ggml-cuda MMQ MATRIX_ROW_PADDING (512-element over-read past last row of src0)
+    static constexpr size_t kTailGuard = 65536;
+    const size_t need_gu = (size_t) n_exps_needed * max_gu + kTailGuard;
+    const size_t need_dn = (size_t) n_exps_needed * max_dn + kTailGuard;
     if (gpu_stage_gu_buf_ && gpu_stage_gu_cap_ >= need_gu && gpu_stage_dn_buf_ && gpu_stage_dn_cap_ >= need_dn) {
         return true;
     }
@@ -1107,6 +1123,8 @@ bool InklingEngine::ensure_gpu_stage_buffers(int32_t n_exps_needed) {
             (double)(need_gu + need_dn) / (1024.0 * 1024.0));
         return false;
     }
+    ggml_backend_buffer_clear(gpu_stage_gu_buf_, 0);
+    ggml_backend_buffer_clear(gpu_stage_dn_buf_, 0);
     gpu_stage_gu_cap_ = need_gu;
     gpu_stage_dn_cap_ = need_dn;
     return true;
@@ -1478,7 +1496,7 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
 
         // Expert MLP: gate_up_exps -> SITU -> down_exps -> weighted sum
         ggml_tensor * h_3d    = ggml_reshape_3d(ctx, h, n_embd, 1, n_tokens);
-        ggml_tensor * gate_up = ggml_mul_mat_id(ctx, L.ffn_gate_up_exps, h_3d, sel_ids); // [2*n_ff, k_exec, n_tokens]
+        ggml_tensor * gate_up = ggml_mul_mat_id_ext(ctx, L.ffn_gate_up_exps, h_3d, sel_ids, L.ffn_gate_up_exps_s, nullptr); // [2*n_ff, k_exec, n_tokens]
         const int64_t n_ff    = gate_up->ne[0] / 2;
         ggml_tensor * gate_t  = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
                                              gate_up->nb[1], gate_up->nb[2], 0);
@@ -1493,7 +1511,7 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
         }
         ggml_tensor * ffn_mid = ggml_mul(ctx, act, up_t);
 
-        ggml_tensor * exp_out = ggml_mul_mat_id(ctx, L.ffn_down_exps, ffn_mid, sel_ids); // [n_embd, k_exec, n_tokens]
+        ggml_tensor * exp_out = ggml_mul_mat_id_ext(ctx, L.ffn_down_exps, ffn_mid, sel_ids, L.ffn_down_exps_s, nullptr); // [n_embd, k_exec, n_tokens]
         exp_out = ggml_mul(ctx, exp_out, weights);
 
         // Sum across k_exec experts
@@ -2193,7 +2211,7 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
             if (hp.situ_linear_beta > 0.0f) {
                 up_t = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up_t, 1.0f / hp.situ_linear_beta)), hp.situ_linear_beta);
             }
-            ggml_tensor * exp_out = ggml_mul(ctx, ggml_mul_mat_id(ctx, w_dn, ggml_mul(ctx, act, up_t), dev_moe_ids_), dev_moe_wts_);
+            ggml_tensor * exp_out = ggml_mul(ctx, ggml_mul_mat_id_ext(ctx, w_dn, ggml_mul(ctx, act, up_t), dev_moe_ids_, expert_cache_.gpu_dn_scale_ones(ip), nullptr), dev_moe_wts_);
             ggml_tensor * moe_sum = ggml_view_2d(ctx, exp_out, n_embd, 1, exp_out->nb[2], 0);
             for (int k = 1; k < k_dec; ++k) {
                 moe_sum = ggml_add(ctx, moe_sum, ggml_view_2d(ctx, exp_out, n_embd, 1, exp_out->nb[2], k * exp_out->nb[1]));
@@ -2574,7 +2592,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             d_h, L.ffn_gate_inp->data, L.ffn_gate_inp->type,
                             L.ffn_exp_probs_b ? static_cast<const float *>(L.ffn_exp_probs_b->data) : nullptr,
                             (int32_t) n_embd, hp.n_expert, native_k, k_exec, active_theta, hp.expert_weights_scale,
-                            cuda_scratch_, cuda_stream_, nullptr, nullptr)) {
+                            cuda_scratch_, cuda_stream_, nullptr, nullptr,
+                            L.ffn_down_exps_s ? static_cast<const float *>(L.ffn_down_exps_s->data) : nullptr)) {
                         return false;
                     }
                     if (!usuzumi_cuda_moe_ffn_decode_resident(
@@ -2712,6 +2731,11 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             ids, wts)) {
                         return false;
                     }
+                    if (!L.ffn_down_scale_host.empty()) {
+                        for (int k = 0; k < k_exec; ++k) {
+                            if (ids[k] >= 0 && (size_t) ids[k] < L.ffn_down_scale_host.size()) wts[k] *= L.ffn_down_scale_host[(size_t) ids[k]];
+                        }
+                    }
                     last_expert_ids_[v].assign(ids, ids + k_exec);
 
                     int32_t gpu_slots[CpuExpertPtrArray::MAX_K];
@@ -2744,7 +2768,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             d_h, L.ffn_gate_inp->data, L.ffn_gate_inp->type,
                             L.ffn_exp_probs_b ? static_cast<const float *>(L.ffn_exp_probs_b->data) : nullptr,
                             (int32_t) n_embd, hp.n_expert, native_k, k_exec, active_theta, hp.expert_weights_scale,
-                            cuda_scratch_, cuda_stream_, ids, wts)) {
+                            cuda_scratch_, cuda_stream_, ids, wts,
+                            L.ffn_down_exps_s ? static_cast<const float *>(L.ffn_down_exps_s->data) : nullptr)) {
                         return false;
                     }
                     last_expert_ids_[v].assign(ids, ids + k_exec);
@@ -2837,6 +2862,11 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             ids, wts)) {
                         return false;
                     }
+                    if (!L.ffn_down_scale_host.empty()) {
+                        for (int k = 0; k < k_exec; ++k) {
+                            if (ids[k] >= 0 && (size_t) ids[k] < L.ffn_down_scale_host.size()) wts[k] *= L.ffn_down_scale_host[(size_t) ids[k]];
+                        }
+                    }
                     last_expert_ids_[v].assign(ids, ids + k_exec);
 
                     CpuExpertPtrArray gu_arr, dn_arr;
@@ -2899,6 +2929,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                                     ++slot_i;
                                 }
                             }
+                            zero_stage_tail(mctx, gpu_stage_gu_buf_, (size_t) n_act_dec * L.gate_up_expert_bytes);
+                            zero_stage_tail(mctx, gpu_stage_dn_buf_, (size_t) n_act_dec * L.down_expert_bytes);
 
                             // Compact [n_act_dec] ids (0..n_act_dec-1, ZERO -1 sentinels -> 0-FLOPs skip & Metal-safe!)
                             ggml_tensor * inp_ids = ggml_new_tensor_2d(mctx, GGML_TYPE_I32, n_act_dec, 1);
@@ -2915,7 +2947,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             if (hp.situ_linear_beta > 0.0f) {
                                 up_t = ggml_scale(mctx, ggml_tanh(mctx, ggml_scale(mctx, up_t, 1.0f / hp.situ_linear_beta)), hp.situ_linear_beta);
                             }
-                            ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id(mctx, w_dn, ggml_mul(mctx, act, up_t), inp_ids), inp_wts);
+                            ggml_tensor * dn_s_dec = ggml_needs_scale(w_dn->type) ? ggml_view_1d(mctx, unit_scale_t_, w_dn->ne[2], 0) : nullptr;
+                            ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id_ext(mctx, w_dn, ggml_mul(mctx, act, up_t), inp_ids, dn_s_dec, nullptr), inp_wts);
                             moe_sum = ggml_view_2d(mctx, exp_out, n_embd, 1, exp_out->nb[2], 0);
                             for (int k = 1; k < n_act_dec; ++k) {
                                 moe_sum = ggml_add(mctx, moe_sum, ggml_view_2d(mctx, exp_out, n_embd, 1, exp_out->nb[2], k * exp_out->nb[1]));
@@ -3366,7 +3399,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     d_h_all, n_tokens, L.ffn_gate_inp->data, L.ffn_gate_inp->type,
                     L.ffn_exp_probs_b ? static_cast<const float *>(L.ffn_exp_probs_b->data) : nullptr,
                     (int32_t) n_embd, hp.n_expert, native_k, k_exec, active_theta, hp.expert_weights_scale,
-                    cuda_scratch_, cuda_stream_, batch_ids.data(), batch_wts.data())) {
+                    cuda_scratch_, cuda_stream_, batch_ids.data(), batch_wts.data(),
+                    L.ffn_down_exps_s ? static_cast<const float *>(L.ffn_down_exps_s->data) : nullptr)) {
                 return false;
             }
             last_expert_ids_[v].assign(
@@ -3468,6 +3502,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     ggml_tensor * w_dn = ggml_new_tensor_3d(mctx, L.down_loc.type, n_ff, n_embd, c_cnt);
                     w_dn->buffer = gpu_stage_dn_buf_;
                     w_dn->data   = stage_dn_base;
+                    zero_stage_tail(mctx, gpu_stage_gu_buf_, (size_t) c_cnt * L.gate_up_expert_bytes);
+                    zero_stage_tail(mctx, gpu_stage_dn_buf_, (size_t) c_cnt * L.down_expert_bytes);
 
                     ggml_tensor * inp_ids = ggml_new_tensor_2d(mctx, GGML_TYPE_I32, k_exec, n_tokens);
                     ggml_tensor * inp_wts = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, 1, k_exec, n_tokens);
@@ -3487,7 +3523,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     if (hp.situ_linear_beta > 0.0f) {
                         up_t = ggml_scale(mctx, ggml_tanh(mctx, ggml_scale(mctx, up_t, 1.0f / hp.situ_linear_beta)), hp.situ_linear_beta);
                     }
-                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id(mctx, w_dn_use, ggml_mul(mctx, act, up_t), inp_ids), inp_wts);
+                    ggml_tensor * dn_s_pf = ggml_needs_scale(w_dn_use->type) ? ggml_view_1d(mctx, unit_scale_t_, w_dn_use->ne[2], 0) : nullptr;
+                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id_ext(mctx, w_dn_use, ggml_mul(mctx, act, up_t), inp_ids, dn_s_pf, nullptr), inp_wts);
                     ggml_tensor * ch_sum = ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], 0);
                     for (int32_t k = 1; k < k_exec; ++k) {
                         ch_sum = ggml_add(mctx, ch_sum, ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], k * exp_out->nb[1]));
@@ -3620,6 +3657,12 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     batch_ids.data(), batch_wts.data())) {
                 return false;
             }
+            if (!L.ffn_down_scale_host.empty()) {
+                for (size_t i = 0; i < batch_ids.size(); ++i) {
+                    const int32_t eid = batch_ids[i];
+                    if (eid >= 0 && (size_t) eid < L.ffn_down_scale_host.size()) batch_wts[i] *= L.ffn_down_scale_host[(size_t) eid];
+                }
+            }
             last_expert_ids_[v].assign(
                 batch_ids.data() + (size_t)(n_tokens - 1) * k_exec,
                 batch_ids.data() + (size_t) n_tokens * k_exec);
@@ -3680,7 +3723,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                 std::vector<int32_t> local_ids((size_t) n_tokens * k_exec);
                 std::vector<float>   local_wts((size_t) n_tokens * k_exec);
 
-                auto run_prefill_moe_pass = [&](ggml_tensor * w_gu_p, ggml_tensor * w_dn_p,
+                auto run_prefill_moe_pass = [&](ggml_tensor * w_gu_p, ggml_tensor * w_dn_p, ggml_tensor * dn_s_p,
                                                 int32_t pass_idx, bool is_last_pass) {
                     const size_t sz = ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false);
                     ggml_context * mctx = ggml_init({ sz, nullptr, true });
@@ -3701,7 +3744,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     if (hp.situ_linear_beta > 0.0f) {
                         up_t = ggml_scale(mctx, ggml_tanh(mctx, ggml_scale(mctx, up_t, 1.0f / hp.situ_linear_beta)), hp.situ_linear_beta);
                     }
-                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id(mctx, w_dn_p, ggml_mul(mctx, act, up_t), inp_ids), inp_wts);
+                    ggml_tensor * dn_s_use = dn_s_p ? dn_s_p : (ggml_needs_scale(w_dn_p->type) ? ggml_view_1d(mctx, unit_scale_t_, w_dn_p->ne[2], 0) : nullptr);
+                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id_ext(mctx, w_dn_p, ggml_mul(mctx, act, up_t), inp_ids, dn_s_use, nullptr), inp_wts);
                     ggml_tensor * ch_sum = ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], 0);
                     for (int32_t k = 1; k < k_exec; ++k) {
                         ch_sum = ggml_add(mctx, ch_sum, ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], k * exp_out->nb[1]));
@@ -3749,6 +3793,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             }
                         }
                         run_prefill_moe_pass(expert_cache_.gpu_gu_tensor(ip), expert_cache_.gpu_dn_tensor(ip),
+                                             expert_cache_.gpu_dn_scale_ones(ip),
                                              pass_idx, (pass_idx + 1 == total_passes));
                         ++pass_idx;
                     }
@@ -3760,7 +3805,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                             const int32_t c_cnt   = std::min<int32_t>(miss_chunk_cap, n_miss - c_start);
                             std::fill(miss_to_local.begin(), miss_to_local.end(), -1);
 
-                            const size_t tsz = ggml_tensor_overhead() * 8;
+                            const size_t tsz = ggml_tensor_overhead() * 16;
                             ggml_context * wctx = ggml_init({ tsz, nullptr, true });
                             ggml_tensor * w_gu = ggml_new_tensor_3d(wctx, L.gate_up_loc.type, n_embd, 2 * n_ff, c_cnt);
                             w_gu->buffer = gpu_stage_gu_buf_;
@@ -3779,6 +3824,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                                 ggml_backend_tensor_set(w_gu, pf_host_gu_tmp_.data(), (size_t) j * L.gate_up_expert_bytes, (size_t) L.gate_up_expert_bytes);
                                 ggml_backend_tensor_set(w_dn, pf_host_dn_tmp_.data(), (size_t) j * L.down_expert_bytes,    (size_t) L.down_expert_bytes);
                             }
+                            zero_stage_tail(wctx, gpu_stage_gu_buf_, (size_t) c_cnt * L.gate_up_expert_bytes);
+                            zero_stage_tail(wctx, gpu_stage_dn_buf_, (size_t) c_cnt * L.down_expert_bytes);
                             for (int32_t t = 0; t < n_tokens; ++t) {
                                 for (int32_t k = 0; k < k_exec; ++k) {
                                     const size_t pos = (size_t) t * k_exec + k;
@@ -3788,7 +3835,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                                     local_wts[pos] = (le >= 0) ? batch_wts[pos] : 0.0f;
                                 }
                             }
-                            run_prefill_moe_pass(w_gu, w_dn, pass_idx, (pass_idx + 1 == total_passes));
+                            run_prefill_moe_pass(w_gu, w_dn, nullptr, pass_idx, (pass_idx + 1 == total_passes));
                             ggml_free(wctx);
                             ++pass_idx;
                         }
@@ -3821,6 +3868,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     ggml_tensor * w_dn = ggml_new_tensor_3d(mctx, L.down_loc.type, n_ff, n_embd, c_cnt);
                     w_dn->buffer = gpu_stage_dn_buf_;
                     w_dn->data   = stage_dn_base;
+                    zero_stage_tail(mctx, gpu_stage_gu_buf_, (size_t) c_cnt * L.gate_up_expert_bytes);
+                    zero_stage_tail(mctx, gpu_stage_dn_buf_, (size_t) c_cnt * L.down_expert_bytes);
 
                     for (int32_t sub = 0; sub < c_cnt; sub += 8) {
                         int32_t sub_cnt = std::min<int32_t>(8, c_cnt - sub);
@@ -3874,7 +3923,8 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     if (hp.situ_linear_beta > 0.0f) {
                         up_t = ggml_scale(mctx, ggml_tanh(mctx, ggml_scale(mctx, up_t, 1.0f / hp.situ_linear_beta)), hp.situ_linear_beta);
                     }
-                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id(mctx, w_dn_use, ggml_mul(mctx, act, up_t), inp_ids), inp_wts);
+                    ggml_tensor * dn_s_pf = ggml_needs_scale(w_dn_use->type) ? ggml_view_1d(mctx, unit_scale_t_, w_dn_use->ne[2], 0) : nullptr;
+                    ggml_tensor * exp_out = ggml_mul(mctx, ggml_mul_mat_id_ext(mctx, w_dn_use, ggml_mul(mctx, act, up_t), inp_ids, dn_s_pf, nullptr), inp_wts);
                     ggml_tensor * ch_sum = ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], 0);
                     for (int32_t k = 1; k < k_exec; ++k) {
                         ch_sum = ggml_add(mctx, ch_sum, ggml_view_2d(mctx, exp_out, n_embd, n_tokens, exp_out->nb[2], k * exp_out->nb[1]));

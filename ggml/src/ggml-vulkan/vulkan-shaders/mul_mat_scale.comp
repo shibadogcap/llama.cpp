@@ -1,0 +1,63 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer Dst {
+    float dst[];
+};
+
+layout(binding = 1) readonly buffer Scale {
+    float scale[];
+};
+
+layout(binding = 2) readonly buffer Ids {
+    int ids[];
+};
+
+layout(push_constant) uniform parameter {
+    uint total;
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint ids_s0;
+    uint ids_s1;
+    uint scale_ch_s;
+    uint scale_exp_s;
+    uint is_per_expert;
+    uint s_ne0;
+    uint s_ne1;
+    uint s_ne2;
+    uint s_ne3;
+    uint s_s0;
+    uint s_s1;
+    uint s_s2;
+    uint s_s3;
+} p;
+
+void main() {
+    const uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (idx >= p.total) {
+        return;
+    }
+
+    const uint i0  = idx % p.ne0;
+    const uint t1  = idx / p.ne0;
+    const uint i1  = t1 % p.ne1;
+    const uint t2  = t1 / p.ne1;
+    const uint i2  = t2 % p.ne2;
+    const uint i3  = t2 / p.ne2;
+
+    if (p.is_per_expert != 0u) {
+        const int expert = ids[i1 * p.ids_s0 + i2 * p.ids_s1];
+        if (expert < 0) {
+            return;
+        }
+        dst[idx] *= scale[i0 * p.scale_ch_s + uint(expert) * p.scale_exp_s];
+    } else {
+        const uint si = (i0 % p.s_ne0) * p.s_s0
+                      + (i1 % p.s_ne1) * p.s_s1
+                      + (i2 % p.s_ne2) * p.s_s2
+                      + (i3 % p.s_ne3) * p.s_s3;
+        dst[idx] *= scale[si];
+    }
+}

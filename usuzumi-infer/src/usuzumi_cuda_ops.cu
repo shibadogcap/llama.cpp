@@ -148,6 +148,7 @@ __global__ void ced_router_gemv32_kernel(
 __global__ void ced_router_select4w_kernel(
     const float * __restrict__ g_probs,
     const float * __restrict__ g_scores,
+    const float * __restrict__ d_dn_scale,
     int n_expert,
     int native_k,
     int k_exec,
@@ -223,8 +224,10 @@ __global__ void ced_router_select4w_kernel(
             p_cum += pk;
             if (use_dyn && (pk / (p_cum + 1e-9f) < ced_theta)) failed = true;
             if (!failed) {
-                out_ids[k]     = top_id[k];
-                out_weights[k] = (pk / sum_nat) * weights_scale;
+                const int eid  = top_id[k];
+                const float ds = (d_dn_scale && eid >= 0) ? d_dn_scale[eid] : 1.0f;
+                out_ids[k]     = eid;
+                out_weights[k] = (pk / sum_nat) * weights_scale * ds;
             } else {
                 out_ids[k]     = -1;
                 out_weights[k] = 0.0f;
@@ -239,6 +242,7 @@ __global__ void ced_router_1pass_kernel(
     const float * __restrict__ x_all,      // [n_tokens, n_embd]
     const void  * __restrict__ W_raw,      // [n_expert, n_embd]
     const float * __restrict__ exp_bias,   // [n_expert] or nullptr
+    const float * __restrict__ d_dn_scale, // [n_expert] or nullptr (NVFP4 per-expert scale)
     int n_embd,
     int n_expert,
     int native_k,
@@ -396,8 +400,10 @@ __global__ void ced_router_1pass_kernel(
                     failed = true;
                 }
                 if (!failed) {
-                    out_ids[k] = top_id[k];
-                    out_w[k]   = (pk / sum_nat) * weights_scale;
+                    const int eid  = top_id[k];
+                    const float ds = (d_dn_scale && eid >= 0) ? d_dn_scale[eid] : 1.0f;
+                    out_ids[k] = eid;
+                    out_w[k]   = (pk / sum_nat) * weights_scale * ds;
                 } else {
                     out_ids[k] = -1;
                     out_w[k]   = 0.0f;
@@ -419,6 +425,7 @@ static constexpr __device__ vec_dot_q_fn_t get_vdot() {
     if constexpr (T == GGML_TYPE_IQ2_S)   return vec_dot_iq2_s_q8_1;
     if constexpr (T == GGML_TYPE_IQ3_XXS) return vec_dot_iq3_xxs_q8_1;
     if constexpr (T == GGML_TYPE_IQ4_NL)  return vec_dot_iq4_nl_q8_1;
+    if constexpr (T == GGML_TYPE_NVFP4)   return vec_dot_nvfp4_q8_1;
     if constexpr (T == GGML_TYPE_Q4_K)    return vec_dot_q4_K_q8_1;
     if constexpr (T == GGML_TYPE_Q5_K)    return vec_dot_q5_K_q8_1;
     if constexpr (T == GGML_TYPE_Q8_0)    return vec_dot_q8_0_q8_1;
@@ -435,6 +442,7 @@ static constexpr __device__ int get_vdr() {
     if constexpr (T == GGML_TYPE_IQ2_S)   return VDR_IQ2_S_Q8_1_MMVQ;
     if constexpr (T == GGML_TYPE_IQ3_XXS) return VDR_IQ3_XXS_Q8_1_MMVQ;
     if constexpr (T == GGML_TYPE_IQ4_NL)  return VDR_IQ4_NL_Q8_1_MMVQ;
+    if constexpr (T == GGML_TYPE_NVFP4)   return VDR_NVFP4_Q8_1_MMVQ;
     if constexpr (T == GGML_TYPE_Q4_K)    return VDR_Q4_K_Q8_1_MMVQ;
     if constexpr (T == GGML_TYPE_Q5_K)    return VDR_Q5_K_Q8_1_MMVQ;
     if constexpr (T == GGML_TYPE_Q8_0)    return VDR_Q8_0_Q8_1_MMVQ;
@@ -900,7 +908,8 @@ bool usuzumi_cuda_ced_router(
     CudaRouterScratch & scratch,
     void        * cuda_stream,
     int32_t     * out_h_ids,
-    float       * out_h_weights
+    float       * out_h_weights,
+    const float * d_dn_scale
 ) {
     cudaStream_t stream = (cudaStream_t) cuda_stream;
     const size_t smem = (size_t) n_embd * sizeof(float);
@@ -926,7 +935,7 @@ bool usuzumi_cuda_ced_router(
             return false;
     }
     ced_router_select4w_kernel<<<1, 32, 0, stream>>>(
-        scratch.d_probs, scratch.d_scores, n_expert, native_k, k_exec, ced_theta, weights_scale,
+        scratch.d_probs, scratch.d_scores, d_dn_scale, n_expert, native_k, k_exec, ced_theta, weights_scale,
         scratch.d_ids, scratch.d_weights);
 
     if (out_h_ids || out_h_weights) {
@@ -954,29 +963,30 @@ bool usuzumi_cuda_ced_router_batch(
     CudaRouterScratch & scratch,
     void        * cuda_stream,
     int32_t     * out_h_ids,
-    float       * out_h_weights
+    float       * out_h_weights,
+    const float * d_dn_scale
 ) {
     cudaStream_t stream = (cudaStream_t) cuda_stream;
     const size_t smem = (size_t)(n_embd + 512) * sizeof(float);
     switch (w_type) {
         case GGML_TYPE_F32:
             ced_router_1pass_kernel<GGML_TYPE_F32><<<n_tokens, 256, smem, stream>>>(
-                d_x, d_W, d_exp_bias, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
+                d_x, d_W, d_exp_bias, d_dn_scale, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
                 scratch.d_batch_ids, scratch.d_batch_weights);
             break;
         case GGML_TYPE_F16:
             ced_router_1pass_kernel<GGML_TYPE_F16><<<n_tokens, 256, smem, stream>>>(
-                d_x, d_W, d_exp_bias, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
+                d_x, d_W, d_exp_bias, d_dn_scale, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
                 scratch.d_batch_ids, scratch.d_batch_weights);
             break;
         case GGML_TYPE_BF16:
             ced_router_1pass_kernel<GGML_TYPE_BF16><<<n_tokens, 256, smem, stream>>>(
-                d_x, d_W, d_exp_bias, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
+                d_x, d_W, d_exp_bias, d_dn_scale, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
                 scratch.d_batch_ids, scratch.d_batch_weights);
             break;
         case GGML_TYPE_Q8_0:
             ced_router_1pass_kernel<GGML_TYPE_Q8_0><<<n_tokens, 256, smem, stream>>>(
-                d_x, d_W, d_exp_bias, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
+                d_x, d_W, d_exp_bias, d_dn_scale, n_embd, n_expert, native_k, k_exec, ced_theta, weights_scale,
                 scratch.d_batch_ids, scratch.d_batch_weights);
             break;
         default:
@@ -1026,6 +1036,7 @@ bool usuzumi_cuda_moe_ffn_decode(
         DISPATCH_GU_STREAM(GGML_TYPE_IQ3_XXS);
         DISPATCH_GU_STREAM(GGML_TYPE_Q2_0);
         DISPATCH_GU_STREAM(GGML_TYPE_IQ4_NL);
+        DISPATCH_GU_STREAM(GGML_TYPE_NVFP4);
         DISPATCH_GU_STREAM(GGML_TYPE_Q4_K);
         DISPATCH_GU_STREAM(GGML_TYPE_Q5_K);
         DISPATCH_GU_STREAM(GGML_TYPE_Q8_0);
@@ -1041,6 +1052,7 @@ bool usuzumi_cuda_moe_ffn_decode(
     switch (dn_type) {
         DISPATCH_DN_STREAM(GGML_TYPE_Q2_0);
         DISPATCH_DN_STREAM(GGML_TYPE_IQ4_NL);
+        DISPATCH_DN_STREAM(GGML_TYPE_NVFP4);
         DISPATCH_DN_STREAM(GGML_TYPE_IQ1_S);
         DISPATCH_DN_STREAM(GGML_TYPE_IQ1_M);
         DISPATCH_DN_STREAM(GGML_TYPE_IQ2_XXS);
@@ -1094,6 +1106,7 @@ bool usuzumi_cuda_moe_ffn_decode_resident(
         DISPATCH_GU_RES(GGML_TYPE_IQ3_XXS);
         DISPATCH_GU_RES(GGML_TYPE_Q2_0);
         DISPATCH_GU_RES(GGML_TYPE_IQ4_NL);
+        DISPATCH_GU_RES(GGML_TYPE_NVFP4);
         DISPATCH_GU_RES(GGML_TYPE_Q4_K);
         DISPATCH_GU_RES(GGML_TYPE_Q5_K);
         DISPATCH_GU_RES(GGML_TYPE_Q8_0);
@@ -1106,6 +1119,7 @@ bool usuzumi_cuda_moe_ffn_decode_resident(
     switch (dn_type) {
         DISPATCH_DN_RES(GGML_TYPE_Q2_0);
         DISPATCH_DN_RES(GGML_TYPE_IQ4_NL);
+        DISPATCH_DN_RES(GGML_TYPE_NVFP4);
         DISPATCH_DN_RES(GGML_TYPE_IQ1_S);
         DISPATCH_DN_RES(GGML_TYPE_IQ1_M);
         DISPATCH_DN_RES(GGML_TYPE_IQ2_XXS);
@@ -1181,6 +1195,7 @@ bool usuzumi_cuda_prefill_expert_batch(
         DISPATCH_PF_GU(GGML_TYPE_IQ3_XXS);
         DISPATCH_PF_GU(GGML_TYPE_Q2_0);
         DISPATCH_PF_GU(GGML_TYPE_IQ4_NL);
+        DISPATCH_PF_GU(GGML_TYPE_NVFP4);
         DISPATCH_PF_GU(GGML_TYPE_Q4_K);
         DISPATCH_PF_GU(GGML_TYPE_Q5_K);
         DISPATCH_PF_GU(GGML_TYPE_Q8_0);
@@ -1192,6 +1207,7 @@ bool usuzumi_cuda_prefill_expert_batch(
     switch (dn_type) {
         DISPATCH_PF_DN(GGML_TYPE_Q2_0);
         DISPATCH_PF_DN(GGML_TYPE_IQ4_NL);
+        DISPATCH_PF_DN(GGML_TYPE_NVFP4);
         DISPATCH_PF_DN(GGML_TYPE_IQ1_S);
         DISPATCH_PF_DN(GGML_TYPE_IQ1_M);
         DISPATCH_PF_DN(GGML_TYPE_IQ2_XXS);

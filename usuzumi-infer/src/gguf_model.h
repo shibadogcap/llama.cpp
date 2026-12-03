@@ -147,8 +147,11 @@ struct PhysLayerWeights {
     int64_t rel_sink_off_sink = -1, rel_sink_n_sink = 0;
 
     // MoE experts: either resident on GPU/RAM (when full_moe_resident == true) OR streamed per-expert!
-    ggml_tensor * ffn_gate_up_exps = nullptr;
-    ggml_tensor * ffn_down_exps = nullptr;
+    ggml_tensor * ffn_gate_up_exps   = nullptr;
+    ggml_tensor * ffn_down_exps      = nullptr;
+    ggml_tensor * ffn_gate_up_exps_s = nullptr; // optional per-expert F32 weight scale (e.g. NVFP4 `.scale`)
+    ggml_tensor * ffn_down_exps_s    = nullptr; // optional per-expert F32 weight scale (e.g. Ora NVFP4 `ffn_down_exps.scale`)
+    std::vector<float> ffn_down_scale_host;     // host copy [n_expert] for CPU / Portable GPU Tier-1 zero-overhead fold!
 
     // Exact file layout for zero-mmap per-expert streaming:
     TensorLoc gate_up_loc;

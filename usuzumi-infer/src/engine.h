@@ -128,6 +128,7 @@ private:
     std::vector<ggml_tensor *> spec_sconv_hist_; // [n_conv-1 + 8, n_sconv_channels] per layer for 0-replay spec rollback!
     static constexpr int32_t MAX_SPEC_BATCH = 8;
     ggml_tensor * zero_sinks_t_ = nullptr; // persistent [n_head] zero tensor (eliminates 48x fill_kernel/tok!)
+    ggml_tensor * unit_scale_t_ = nullptr; // persistent [1] F32 = 1.0f scalar for NVFP4 ggml_mul_mat_id_ext!
 
     // Reusable host staging buffers
     std::vector<int32_t>     host_pos_;

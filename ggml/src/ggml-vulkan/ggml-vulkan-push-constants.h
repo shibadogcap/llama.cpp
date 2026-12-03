@@ -771,6 +771,17 @@ struct vk_op_inkling2_short_conv_push_constants {
 };
 static_assert(sizeof(vk_op_inkling2_short_conv_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
 
+struct vk_op_mul_mat_scale_push_constants {
+    uint32_t total;
+    uint32_t ne0, ne1, ne2;
+    uint32_t ids_s0, ids_s1;
+    uint32_t scale_ch_s, scale_exp_s;
+    uint32_t is_per_expert;
+    uint32_t s_ne0, s_ne1, s_ne2, s_ne3;
+    uint32_t s_s0, s_s1, s_s2, s_s3;
+};
+static_assert(sizeof(vk_op_mul_mat_scale_push_constants) <= 128, "push constants exceed 128B Vulkan limit");
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

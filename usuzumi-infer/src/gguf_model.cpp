@@ -458,6 +458,10 @@ bool InklingModel::load_weights(ggml_backend_t backend, bool load_all_experts, b
         L.gate_up_expert_bytes = L.gate_up_loc.n_bytes / (uint64_t) hp_.n_expert;
         L.down_expert_bytes    = L.down_loc.n_bytes    / (uint64_t) hp_.n_expert;
 
+        // Optional NVFP4 per-expert F32 weight scales (e.g. Ora-2.6bpw / 2.4bpw `blk.X.ffn_down_exps.scale`)
+        L.ffn_gate_up_exps_s = make_tensor(b + "ffn_gate_up_exps.scale", false);
+        L.ffn_down_exps_s    = make_tensor(b + "ffn_down_exps.scale",    false);
+
         if (load_all_experts) {
             L.ffn_gate_up_exps = make_tensor(b + "ffn_gate_up_exps.weight", true, false, allow_repack_experts);
             L.ffn_down_exps    = make_tensor(b + "ffn_down_exps.weight",    true, false, allow_repack_experts);
@@ -592,8 +596,21 @@ bool InklingModel::load_weights(ggml_backend_t backend, bool load_all_experts, b
         }
     }
 
-    std::printf("[usuzumi-infer] Loaded %zu resident tensors (%.2f MiB, packed Q=%d KV=%d QKV=%d, repacked=%d) onto %s (experts_resident=%s)\n",
+    // Cache host copy of optional per-expert down scales (e.g. Ora NVFP4 `ffn_down_exps.scale`, 512 B/layer!)
+    int nvfp4_scaled_layers = 0;
+    for (int i = 0; i < hp_.n_phys; ++i) {
+        auto & L = layers[i];
+        if (L.ffn_down_exps_s) {
+            const size_t n_el = (size_t) ggml_nelements(L.ffn_down_exps_s);
+            L.ffn_down_scale_host.resize(n_el);
+            ggml_backend_tensor_get(L.ffn_down_exps_s, L.ffn_down_scale_host.data(), 0, n_el * sizeof(float));
+            ++nvfp4_scaled_layers;
+        }
+    }
+
+    std::printf("[usuzumi-infer] Loaded %zu resident tensors (%.2f MiB, packed Q=%d KV=%d QKV=%d, repacked=%d%s) onto %s (experts_resident=%s)\n",
         items.size(), (double) total_bytes / (1024.0 * 1024.0), packed_q_count, packed_kv_count, packed_qkv_count, repacked_count,
+        nvfp4_scaled_layers > 0 ? ", nvfp4_scales=ON" : "",
         ggml_backend_name(backend), load_all_experts ? "ALL" : "STREAMED");
     return true;
 }

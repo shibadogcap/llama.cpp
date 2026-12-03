@@ -814,7 +814,7 @@ bool ThreeTierExpertCache::init_gpu_tier1(const InklingModel * model,
     }
 
     // Allocate all contiguous 3D GPU Tier-1 pool tensors in ONE portable ggml_backend_buffer_t!
-    const size_t ctx_sz = ggml_tensor_overhead() * ((size_t) nb * 4 + 16);
+    const size_t ctx_sz = ggml_tensor_overhead() * ((size_t) nb * 6 + 16);
     gpu_t1_ctx_ = ggml_init({ ctx_sz, nullptr, true });
     if (!gpu_t1_ctx_) return false;
     for (int b = 0; b < nb; ++b) {
@@ -823,12 +823,24 @@ bool ThreeTierExpertCache::init_gpu_tier1(const InklingModel * model,
         gb.dn_tensor = ggml_new_tensor_3d(gpu_t1_ctx_, gb.dn_type, gb.n_ff, gb.n_embd, gb.n_total);
         ggml_format_name(gb.gu_tensor, "gpu_t1_gu_b%d", b);
         ggml_format_name(gb.dn_tensor, "gpu_t1_dn_b%d", b);
+        if (ggml_needs_scale(gb.dn_type)) {
+            gb.dn_scale_ones = ggml_new_tensor_1d(gpu_t1_ctx_, GGML_TYPE_F32, gb.n_total);
+            ggml_format_name(gb.dn_scale_ones, "gpu_t1_dn_s1_b%d", b);
+        }
     }
     gpu_t1_buf_ = ggml_backend_alloc_ctx_tensors(gpu_t1_ctx_, gpu_backend_);
     if (!gpu_t1_buf_) {
         std::fprintf(stderr, "[expert-cache] failed to allocate Portable GPU Tier-1 pool (%.1f MiB on %s)\n",
             (double) total_gpu_bytes / (1024.0 * 1024.0), ggml_backend_name(gpu_backend_));
         return false;
+    }
+    // Zero-initialize entire Tier-1 buffer (incl. MMQ MATRIX_ROW_PADDING tail & unpopulated slots) before setting unit scales!
+    ggml_backend_buffer_clear(gpu_t1_buf_, 0);
+    for (int b = 0; b < nb; ++b) {
+        if (gpu_buckets_[b].dn_scale_ones) {
+            std::vector<float> ones((size_t) gpu_buckets_[b].n_total, 1.0f);
+            ggml_backend_tensor_set(gpu_buckets_[b].dn_scale_ones, ones.data(), 0, ones.size() * sizeof(float));
+        }
     }
 
     // Compact shared Host Warm Pool for 4-worker async NVMe prefetch (smaller on UMA to keep Peak RSS lean!)
