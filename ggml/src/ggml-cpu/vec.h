@@ -941,7 +941,55 @@ inline static void ggml_vec_step_f16 (const int n, ggml_fp16_t * y, const ggml_f
         y[i] = GGML_CPU_FP32_TO_FP16((GGML_CPU_FP16_TO_FP32(x[i]) > 0.f) ? 1.f : 0.f);
     }
 }
+#if defined(__AVX2__) && defined(__FMA__)
+static inline __m256 ggml_avx2_exp_ps(__m256 x) {
+    // High-accuracy Cephes-style 5th-order Remez polynomial for exp(x), max rel err < 3e-7
+    const __m256 lo = _mm256_set1_ps(-88.3762626647949f);
+    const __m256 hi = _mm256_set1_ps( 88.3762626647949f);
+    x = _mm256_max_ps(_mm256_min_ps(x, hi), lo);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm256_fnmadd_ps(fx, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    __m256i emm0 = _mm256_cvtps_epi32(fx);
+    emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(0x7f));
+    emm0 = _mm256_slli_epi32(emm0, 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(emm0));
+}
+inline static void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    const __m256 neg2 = _mm256_set1_ps(-2.0f);
+    const __m256 clamp_hi = _mm256_set1_ps(9.5f);
+    const __m256 clamp_lo = _mm256_set1_ps(-9.5f);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        // tanh(x) = sign(x) * (1 - 2 / (exp(2*|x|) + 1)) -> numerically stable for all x!
+        __m256 vc = _mm256_max_ps(_mm256_min_ps(vx, clamp_hi), clamp_lo);
+        __m256 ax = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vc);
+        __m256 sgn = _mm256_and_ps(vx, _mm256_set1_ps(-0.0f));
+        __m256 e = ggml_avx2_exp_ps(_mm256_mul_ps(neg2, ax)); // exp(-2*|x|) in (0, 1]
+        __m256 num = _mm256_sub_ps(one, e);
+        __m256 den = _mm256_add_ps(one, e);
+        __m256 res = _mm256_or_ps(_mm256_div_ps(num, den), sgn);
+        _mm256_storeu_ps(y + i, res);
+    }
+    (void) two;
+    for (; i < n; ++i) y[i] = tanhf(x[i]);
+}
+#else
 inline static void ggml_vec_tanh_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = tanhf(x[i]);  }
+#endif
 inline static void ggml_vec_tanh_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(tanhf(GGML_CPU_FP16_TO_FP32(x[i])));
@@ -962,7 +1010,21 @@ inline static void ggml_vec_relu_f16 (const int n, ggml_fp16_t * y, const ggml_f
     }
 }
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) { for (int i = 0; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f); }
+#if defined(__AVX2__) && defined(__FMA__)
+inline static void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 neg = _mm256_set1_ps(-0.0f);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 e = ggml_avx2_exp_ps(_mm256_xor_ps(vx, neg));
+        _mm256_storeu_ps(y + i, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+    }
+    for (; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i]));
+}
+#else
 inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
+#endif
 inline static void ggml_vec_sigmoid_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(1.f / (1.f + expf(-GGML_CPU_FP16_TO_FP32(x[i]))));

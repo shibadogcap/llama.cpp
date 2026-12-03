@@ -10,6 +10,11 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace usuzumi {
 
@@ -42,11 +47,243 @@ ggml_tensor * op_rms_norm(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * w
     return cur;
 }
 
+// Ultra-fast 1-pass L1-resident CPU DepthMix custom op (eliminates 144x RMS_NORM + CONCAT + REPEAT + 288x F32 MUL_MAT + 144x 48MB transpose CONT!)
+// dst shape: [n_q, n_embd, n_tokens, 1] F32
+// Runtime AVX2+FMA on x86_64 GCC/Clang, compile-time NEON on ARM64, portable scalar fallback everywhere else!
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static float cpu_dot_f32_avx2_impl(const float * a, const float * b, int64_t n) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
+    }
+    s0 = _mm256_add_ps(s0, s1);
+    for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    __m128 lo = _mm256_castps256_ps128(s0), hi = _mm256_extractf128_ps(s0, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(lo); lo = _mm_add_ps(lo, sh);
+    sh = _mm_movehl_ps(sh, lo); lo = _mm_add_ss(lo, sh);
+    float sum = _mm_cvtss_f32(lo);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+static void cpu_depth_mix_f32_avx2_body(
+    const float * pre_base, const float * cur_base, const float * q_base, float * dst_base,
+    int64_t n_q, int64_t n_embd, int64_t n_pre, int64_t t0, int64_t t1
+) {
+    const int64_t K = n_pre + 1;
+    const float inv_sqrt_d = 1.0f / std::sqrt((float) n_embd);
+    float scores[4][32];
+    float wts[4][32];
+    const float * k_ptrs[32];
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const float * cur = cur_base + (size_t) t * n_embd;
+        const float ss = cpu_dot_f32_avx2_impl(cur, cur, n_embd);
+        const float inv_rms = 1.0f / std::sqrt(ss / (float) n_embd + 1e-6f);
+
+        for (int64_t q = 0; q < n_q; ++q) {
+            scores[q][n_pre] = cpu_dot_f32_avx2_impl(cur, q_base + (size_t) q * n_embd, n_embd) * inv_rms * inv_sqrt_d;
+        }
+        for (int64_t k = 0; k < n_pre; ++k) {
+            const float * pk = pre_base + ((size_t) t * n_pre + k) * n_embd;
+            k_ptrs[k] = pk;
+            for (int64_t q = 0; q < n_q; ++q) {
+                scores[q][k] = cpu_dot_f32_avx2_impl(pk, q_base + (size_t) q * n_embd, n_embd) * inv_sqrt_d;
+            }
+        }
+        for (int64_t q = 0; q < n_q; ++q) {
+            float mx = scores[q][0];
+            for (int64_t k = 1; k < K; ++k) mx = std::max(mx, scores[q][k]);
+            float sm = 0.0f;
+            for (int64_t k = 0; k < K; ++k) { wts[q][k] = std::exp(scores[q][k] - mx); sm += wts[q][k]; }
+            const float inv_sm = 1.0f / sm;
+            for (int64_t k = 0; k < K; ++k) wts[q][k] *= inv_sm;
+            wts[q][n_pre] *= inv_rms;
+        }
+
+        float * out_t = dst_base + (size_t) t * n_embd * n_q;
+        if (n_q == 1) {
+            int64_t d = 0;
+            const __m256 wc = _mm256_set1_ps(wts[0][n_pre]);
+            for (; d + 8 <= n_embd; d += 8) {
+                __m256 a = _mm256_mul_ps(_mm256_loadu_ps(cur + d), wc);
+                for (int64_t k = 0; k < n_pre; ++k) {
+                    a = _mm256_fmadd_ps(_mm256_loadu_ps(k_ptrs[k] + d), _mm256_set1_ps(wts[0][k]), a);
+                }
+                _mm256_storeu_ps(out_t + d, a);
+            }
+            for (; d < n_embd; ++d) {
+                float a = wts[0][n_pre] * cur[d];
+                for (int64_t k = 0; k < n_pre; ++k) a += wts[0][k] * k_ptrs[k][d];
+                out_t[d] = a;
+            }
+        } else {
+            int64_t d = 0;
+            alignas(32) float tmp[4][8];
+            for (; d + 8 <= n_embd; d += 8) {
+                const __m256 vc = _mm256_loadu_ps(cur + d);
+                __m256 a[4];
+                for (int64_t q = 0; q < n_q; ++q) a[q] = _mm256_mul_ps(vc, _mm256_set1_ps(wts[q][n_pre]));
+                for (int64_t k = 0; k < n_pre; ++k) {
+                    const __m256 vk = _mm256_loadu_ps(k_ptrs[k] + d);
+                    for (int64_t q = 0; q < n_q; ++q) a[q] = _mm256_fmadd_ps(vk, _mm256_set1_ps(wts[q][k]), a[q]);
+                }
+                for (int64_t q = 0; q < n_q; ++q) _mm256_store_ps(tmp[q], a[q]);
+                for (int j = 0; j < 8; ++j) {
+                    float * o = out_t + (d + j) * n_q;
+                    for (int64_t q = 0; q < n_q; ++q) o[q] = tmp[q][j];
+                }
+            }
+            for (; d < n_embd; ++d) {
+                float * o = out_t + d * n_q;
+                for (int64_t q = 0; q < n_q; ++q) {
+                    float a = wts[q][n_pre] * cur[d];
+                    for (int64_t k = 0; k < n_pre; ++k) a += wts[q][k] * k_ptrs[k][d];
+                    o[q] = a;
+                }
+            }
+        }
+    }
+}
+#endif
+
+static inline float cpu_dot_f32_portable(const float * a, const float * b, int64_t n) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i),     vld1q_f32(b + i));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    s0 = vaddq_f32(s0, s1);
+    float sum = vaddvq_f32(s0);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int64_t i = 0; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+static void cpu_depth_mix_f32_op(struct ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    const bool has_pre = (dst->src[2] != nullptr);
+    const ggml_tensor * pre_t   = has_pre ? dst->src[0] : nullptr;
+    const ggml_tensor * cur_t   = has_pre ? dst->src[1] : dst->src[0];
+    const ggml_tensor * query_t = has_pre ? dst->src[2] : dst->src[1];
+
+    const int64_t n_q      = dst->ne[0];
+    const int64_t n_embd   = dst->ne[1];
+    const int64_t n_tokens = dst->ne[2];
+    const int64_t n_pre    = pre_t ? pre_t->ne[1] : 0;
+
+    const int64_t t_chunk = (n_tokens + nth - 1) / nth;
+    const int64_t t0      = (int64_t) ith * t_chunk;
+    const int64_t t1      = std::min<int64_t>(n_tokens, t0 + t_chunk);
+    if (t0 >= t1) return;
+
+    const float * q_base   = static_cast<const float *>(query_t->data);
+    const float * cur_base = static_cast<const float *>(cur_t->data);
+    const float * pre_base = pre_t ? static_cast<const float *>(pre_t->data) : nullptr;
+    float       * dst_base = static_cast<float *>(dst->data);
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2_fma = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+    if (has_avx2_fma) {
+        cpu_depth_mix_f32_avx2_body(pre_base, cur_base, q_base, dst_base, n_q, n_embd, n_pre, t0, t1);
+        return;
+    }
+#endif
+
+    const int64_t K        = n_pre + 1;
+    const float inv_sqrt_d = 1.0f / std::sqrt((float) n_embd);
+    float scores[4][32];
+    float wts[4][32];
+    const float * k_ptrs[32];
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const float * cur = cur_base + (size_t) t * n_embd;
+        const float ss = cpu_dot_f32_portable(cur, cur, n_embd);
+        const float inv_rms = 1.0f / std::sqrt(ss / (float) n_embd + 1e-6f);
+
+        for (int64_t q = 0; q < n_q; ++q) {
+            scores[q][n_pre] = cpu_dot_f32_portable(cur, q_base + (size_t) q * n_embd, n_embd) * inv_rms * inv_sqrt_d;
+        }
+        for (int64_t k = 0; k < n_pre; ++k) {
+            const float * pk = pre_base + ((size_t) t * n_pre + k) * n_embd;
+            k_ptrs[k] = pk;
+            for (int64_t q = 0; q < n_q; ++q) {
+                scores[q][k] = cpu_dot_f32_portable(pk, q_base + (size_t) q * n_embd, n_embd) * inv_sqrt_d;
+            }
+        }
+        for (int64_t q = 0; q < n_q; ++q) {
+            float mx = scores[q][0];
+            for (int64_t k = 1; k < K; ++k) mx = std::max(mx, scores[q][k]);
+            float sm = 0.0f;
+            for (int64_t k = 0; k < K; ++k) { wts[q][k] = std::exp(scores[q][k] - mx); sm += wts[q][k]; }
+            const float inv_sm = 1.0f / sm;
+            for (int64_t k = 0; k < K; ++k) wts[q][k] *= inv_sm;
+            wts[q][n_pre] *= inv_rms;
+        }
+
+        float * out_t = dst_base + (size_t) t * n_embd * n_q;
+        if (n_q == 1) {
+            int64_t d = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const float32x4_t wc = vdupq_n_f32(wts[0][n_pre]);
+            for (; d + 4 <= n_embd; d += 4) {
+                float32x4_t a = vmulq_f32(vld1q_f32(cur + d), wc);
+                for (int64_t k = 0; k < n_pre; ++k) a = vfmaq_f32(a, vld1q_f32(k_ptrs[k] + d), vdupq_n_f32(wts[0][k]));
+                vst1q_f32(out_t + d, a);
+            }
+#endif
+            for (; d < n_embd; ++d) {
+                float a = wts[0][n_pre] * cur[d];
+                for (int64_t k = 0; k < n_pre; ++k) a += wts[0][k] * k_ptrs[k][d];
+                out_t[d] = a;
+            }
+        } else {
+            int64_t d = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            alignas(16) float tmp[4][4];
+            for (; d + 4 <= n_embd; d += 4) {
+                const float32x4_t vc = vld1q_f32(cur + d);
+                float32x4_t a[4];
+                for (int64_t q = 0; q < n_q; ++q) a[q] = vmulq_f32(vc, vdupq_n_f32(wts[q][n_pre]));
+                for (int64_t k = 0; k < n_pre; ++k) {
+                    const float32x4_t vk = vld1q_f32(k_ptrs[k] + d);
+                    for (int64_t q = 0; q < n_q; ++q) a[q] = vfmaq_f32(a[q], vk, vdupq_n_f32(wts[q][k]));
+                }
+                for (int64_t q = 0; q < n_q; ++q) vst1q_f32(tmp[q], a[q]);
+                for (int j = 0; j < 4; ++j) {
+                    float * o = out_t + (d + j) * n_q;
+                    for (int64_t q = 0; q < n_q; ++q) o[q] = tmp[q][j];
+                }
+            }
+#endif
+            for (; d < n_embd; ++d) {
+                float * o = out_t + d * n_q;
+                for (int64_t q = 0; q < n_q; ++q) {
+                    float a = wts[q][n_pre] * cur[d];
+                    for (int64_t k = 0; k < n_pre; ++k) a += wts[q][k] * k_ptrs[k][d];
+                    o[q] = a;
+                }
+            }
+        }
+    }
+}
+
 // Helper: depth-mix stack cache within one graph build (avoids redundant rms_norm & concat)
 struct MixCache {
     ggml_context * ctx;
     int64_t n_embd;
     int64_t n_tokens;
+    bool use_cpu_fused = false;
     std::map<std::vector<ggml_tensor *>, ggml_tensor *> stacks;
 
     ggml_tensor * stack(const std::vector<ggml_tensor *> & list) {
@@ -60,6 +297,19 @@ struct MixCache {
     }
 
     ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+        if (use_cpu_fused && query->ne[1] <= 4 && blocks.size() < 31) {
+            const int n_tasks = (n_tokens > 1) ? GGML_N_TASKS_MAX : 1;
+            if (blocks.empty()) {
+                ggml_tensor * args[2] = { cur, query };
+                return ggml_custom_4d(ctx, GGML_TYPE_F32, query->ne[1], n_embd, n_tokens, 1,
+                                      args, 2, cpu_depth_mix_f32_op, n_tasks, nullptr);
+            } else {
+                ggml_tensor * pre = stack(blocks);
+                ggml_tensor * args[3] = { pre, cur, query };
+                return ggml_custom_4d(ctx, GGML_TYPE_F32, query->ne[1], n_embd, n_tokens, 1,
+                                      args, 3, cpu_depth_mix_f32_op, n_tasks, nullptr);
+            }
+        }
         ggml_tensor * states = stack({cur});
         if (!blocks.empty()) {
             states = ggml_concat(ctx, stack(blocks), states, 1);
@@ -1214,7 +1464,7 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
     tau = ggml_reshape_3d(ctx, ggml_scale_bias(ctx, tau, hp.f_log_scale_alpha, 1.0f), 1, 1, n_tokens);
     ggml_build_forward_expand(gf, tau);
 
-    MixCache mc{ctx, n_embd, n_tokens, {}};
+    MixCache mc{ctx, n_embd, n_tokens, (backend_main_ == backend_cpu_), {}};
 
     // Helper: build one virtual layer (il = cache/state slot, ip = physical weight index)
     auto build_one_layer = [&](int il, int ip, ggml_tensor * h, std::vector<ggml_tensor *> & blocks,
@@ -1311,6 +1561,9 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
                 if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                     Rcur    = slice_rows(L.q_pack_off_rel,  L.q_pack_n_rel);
                     sinks_q = slice_rows(L.q_pack_off_sink, L.q_pack_n_sink);
+                } else if (L.q_pack_off_rel >= 0) {
+                    Rcur    = slice_rows(L.q_pack_off_rel,  L.q_pack_n_rel);
+                    sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
                 } else {
                     op_rel_sink(ctx, L, inputs[0], n_tokens, Rcur, sinks_q);
                 }
@@ -1328,6 +1581,9 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
                     if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                         Rcur    = slice_rows(L.q_pack_off_rel,  L.q_pack_n_rel);
                         sinks_q = slice_rows(L.q_pack_off_sink, L.q_pack_n_sink);
+                    } else if (L.q_pack_off_rel >= 0) {
+                        Rcur    = slice_rows(L.q_pack_off_rel,  L.q_pack_n_rel);
+                        sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
                     } else {
                         op_rel_sink(ctx, L, inputs[0], n_tokens, Rcur, sinks_q);
                     }
@@ -1386,8 +1642,11 @@ bool InklingEngine::build_graph(CachedGraph & cg, int32_t n_tokens, int32_t n_kv
             ggml_tensor * K_fa = ggml_permute(ctx, K_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv, 1]
             ggml_tensor * V_fa = ggml_permute(ctx, V_all, 0, 2, 1, 3); // [head_dim, n_kv_view, n_head_kv, 1]
 
-            // Relative position bias table + per-query sink shift (attn_rel_bias pre-padded at load time!)
-            ggml_tensor * table   = ggml_mul_mat(ctx, L.attn_rel_bias, Rcur); // [extent+1, n_head, n_tokens]
+            // Relative position bias table + per-query sink shift (flatten [n_rel, n_head, T] -> 2D SGEMM for llamafile/cuBLAS!)
+            ggml_tensor * table = (n_tokens > 1 && ggml_is_contiguous(Rcur))
+                ? ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.attn_rel_bias, ggml_reshape_2d(ctx, Rcur, Rcur->ne[0], n_head * n_tokens)),
+                                  L.attn_rel_bias->ne[1], n_head, n_tokens)
+                : ggml_mul_mat(ctx, L.attn_rel_bias, Rcur); // [extent+1, n_head, n_tokens]
             table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, sinks_q, 1, n_head, n_tokens));
 
             ggml_tensor * zero_s = ggml_view_1d(ctx, zero_sinks_t_, n_head, 0);
@@ -2059,6 +2318,9 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
             if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                 Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
                 sinks_q = sl(L.q_pack_off_sink, L.q_pack_n_sink);
+            } else if (L.q_pack_off_rel >= 0) {
+                Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
+                sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
             } else {
                 op_rel_sink(ctx, L, inputs[0], 1, Rcur, sinks_q);
             }
@@ -2075,6 +2337,9 @@ bool InklingEngine::rebuild_layered_decode_graphs(int32_t n_kv_f_view, int32_t n
                 if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                     Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
                     sinks_q = sl(L.q_pack_off_sink, L.q_pack_n_sink);
+                } else if (L.q_pack_off_rel >= 0) {
+                    Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
+                    sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
                 } else {
                     op_rel_sink(ctx, L, inputs[0], 1, Rcur, sinks_q);
                 }
@@ -3190,7 +3455,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                 ggml_set_input(inp_qsa_tidx);
             }
 
-            MixCache mc{ctx, n_embd, n_tokens, {}};
+            MixCache mc{ctx, n_embd, n_tokens, (backend_main_ == backend_cpu_), {}};
             ggml_tensor * cur_t = slice_act(ctx, act_cur_);
             ggml_tensor * tau_t = ggml_view_3d(ctx, act_tau_, 1, 1, n_tokens, act_tau_->nb[1], act_tau_->nb[2], 0);
 
@@ -3252,6 +3517,9 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                 if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                     Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
                     sinks_q = sl(L.q_pack_off_sink, L.q_pack_n_sink);
+                } else if (L.q_pack_off_rel >= 0) {
+                    Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
+                    sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
                 } else {
                     op_rel_sink(ctx, L, inputs[0], n_tokens, Rcur, sinks_q);
                 }
@@ -3269,6 +3537,9 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
                     if (L.q_pack_off_rel >= 0 && L.q_pack_off_sink >= 0) {
                         Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
                         sinks_q = sl(L.q_pack_off_sink, L.q_pack_n_sink);
+                    } else if (L.q_pack_off_rel >= 0) {
+                        Rcur    = sl(L.q_pack_off_rel,  L.q_pack_n_rel);
+                        sinks_q = ggml_mul_mat(ctx, L.attn_sink_proj, inputs[0]);
                     } else {
                         op_rel_sink(ctx, L, inputs[0], n_tokens, Rcur, sinks_q);
                     }
@@ -3318,7 +3589,10 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
             ggml_tensor * K_fa = ggml_permute(ctx, K_all, 0, 2, 1, 3);
             ggml_tensor * V_fa = ggml_permute(ctx, V_all, 0, 2, 1, 3);
 
-            ggml_tensor * table = ggml_mul_mat(ctx, L.attn_rel_bias, Rcur);
+            ggml_tensor * table = (n_tokens > 1 && ggml_is_contiguous(Rcur))
+                ? ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.attn_rel_bias, ggml_reshape_2d(ctx, Rcur, Rcur->ne[0], n_head * n_tokens)),
+                                  L.attn_rel_bias->ne[1], n_head, n_tokens)
+                : ggml_mul_mat(ctx, L.attn_rel_bias, Rcur);
             table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, sinks_q, 1, n_head, n_tokens));
             ggml_tensor * zero_s = ggml_view_1d(ctx, zero_sinks_t_, n_head, 0);
 
@@ -4069,7 +4343,7 @@ bool InklingEngine::eval_chunk_layered(const int32_t * tokens, const float * emb
         ggml_context * ctx = ggml_init(gp);
         ggml_cgraph  * gf  = ggml_new_graph_custom(ctx, 128, false);
 
-        MixCache mc{ctx, n_embd, n_tokens, {}};
+        MixCache mc{ctx, n_embd, n_tokens, (backend_main_ == backend_cpu_), {}};
         std::vector<ggml_tensor *> blocks_v;
         for (int bi = 0; bi < n_blocks; ++bi) blocks_v.push_back(slice_act(ctx, act_blocks_[bi]));
 

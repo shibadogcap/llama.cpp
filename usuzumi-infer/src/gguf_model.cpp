@@ -308,7 +308,7 @@ bool InklingModel::load_weights(ggml_backend_t backend, bool load_all_experts, b
         }
         const TensorLoc & loc = it->second;
         int64_t ne[4] = { loc.ne[0], loc.ne[1], loc.ne[2], loc.ne[3] };
-        if (pad_ne1) ne[1] += 1;
+        if (pad_ne1) ne[1] = ((ne[1] + 1 + 15) / 16) * 16; // +1 zero row, 16-aligned so llamafile_sgemm (m%4==0) & TensorCore trigger!
         const bool do_f16 = to_f16 && (loc.type == GGML_TYPE_F32 || loc.type == GGML_TYPE_BF16);
         const ggml_type dst_type = do_f16 ? GGML_TYPE_F16 : loc.type;
         const bool do_rep = allow_repack && !pad_ne1 && !do_f16 && (loc.n_dims == 2 || loc.n_dims == 3) && can_repack_2d(dst_type, ne[0], ne[1]);
@@ -369,10 +369,13 @@ bool InklingModel::load_weights(ggml_backend_t backend, bool load_all_experts, b
         } else {
             L.wqkv_gate = make_tensor(b + "attn_gate.weight", true, false, true);
         }
-        if (loc_rel.type == loc_q.type && loc_rel.ne[0] == loc_q.ne[0] &&
-            loc_sink.type == loc_q.type && loc_sink.ne[0] == loc_q.ne[0]) {
+        if (loc_rel.type == loc_q.type && loc_rel.ne[0] == loc_q.ne[0]) {
             q_parts.push_back(loc_rel);  L.q_pack_off_rel  = row_off; L.q_pack_n_rel  = loc_rel.ne[1];  row_off += loc_rel.ne[1];  q_parts_bytes += loc_rel.n_bytes;
-            q_parts.push_back(loc_sink); L.q_pack_off_sink = row_off; L.q_pack_n_sink = loc_sink.ne[1]; row_off += loc_sink.ne[1]; q_parts_bytes += loc_sink.n_bytes;
+            if (loc_sink.type == loc_q.type && loc_sink.ne[0] == loc_q.ne[0]) {
+                q_parts.push_back(loc_sink); L.q_pack_off_sink = row_off; L.q_pack_n_sink = loc_sink.ne[1]; row_off += loc_sink.ne[1]; q_parts_bytes += loc_sink.n_bytes;
+            } else {
+                L.attn_sink_proj = make_tensor(b + "attn_sink_proj.weight", true, false, true, true);
+            }
         } else if (loc_rel.type == loc_sink.type && loc_rel.ne[0] == loc_sink.ne[0] &&
                    (loc_rel.type == GGML_TYPE_BF16 || loc_rel.type == GGML_TYPE_F32 || loc_rel.type == GGML_TYPE_F16)) {
             // Pack attn_rel + attn_sink_proj into ONE F16 matrix (converts BF16->F16 + cuts 48 GEMVs/tok!)
@@ -526,7 +529,7 @@ bool InklingModel::load_weights(ggml_backend_t backend, bool load_all_experts, b
                 }
                 const int64_t ne0      = pt.ne[0];
                 const int64_t ne1_orig = pt.ne[1];
-                const int64_t ne1_pad  = ne1_orig + 1;
+                const int64_t ne1_pad  = it.tensor->ne[1];
                 const int64_t n_slices = std::max<int64_t>(1, pt.ne[2]) * std::max<int64_t>(1, pt.ne[3]);
                 std::memset(dst_buf, 0, (size_t) it.total_bytes);
                 if (it.f32_to_f16) {

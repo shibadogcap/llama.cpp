@@ -1600,7 +1600,38 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     float tmp[16];
 
+    const bool use_iq_mt = (ir1_end - ir1_start >= 2) &&
+        (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_S);
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        if (use_iq_mt) {
+            const int n_t = (int) (MIN(iir1 + blck_1, ir1_end) - iir1);
+            const void * src1_cols[16];
+            float      * dst_cols[16];
+            for (int t = 0; t < n_t; ++t) {
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, iir1 + t);
+                const int id       = row_mapping.i1;
+                const int64_t i11  = id % ne11;
+                const int64_t i12  = row_mapping.i2;
+                src1_cols[t] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                dst_cols[t] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
+            }
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                if (ggml_vec_dot_iq_mt_q8_K(type, (int) ne00, src0_cur + ir0*nb01, src1_cols, n_t, tmp)) {
+                    for (int t = 0; t < n_t; ++t) {
+                        dst_cols[t][ir0] = tmp[t];
+                    }
+                } else {
+                    for (int t = 0; t < n_t; ++t) {
+                        vec_dot(ne00, &dst_cols[t][ir0], 0, src0_cur + ir0*nb01, 0, src1_cols[t], 0, 1);
+                    }
+                }
+            }
+            continue;
+        }
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
                 const int64_t _i12 = ir1; // logical row index for this expert
@@ -3283,6 +3314,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    static int s_cpu_prof = -1;
+    if (s_cpu_prof < 0) s_cpu_prof = (getenv("GGML_CPU_PROF") && getenv("GGML_CPU_PROF")[0] == '1') ? 1 : 0;
+    const bool do_prof = (s_cpu_prof == 1 && state->ith == 0 && cgraph->n_nodes >= 1000);
+    int64_t prof_us[GGML_OP_COUNT][GGML_TYPE_COUNT];
+    int32_t prof_cnt[GGML_OP_COUNT][GGML_TYPE_COUNT];
+    if (do_prof) {
+        memset(prof_us, 0, sizeof(prof_us));
+        memset(prof_cnt, 0, sizeof(prof_cnt));
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3294,6 +3335,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+
+        int64_t t_p0 = do_prof ? ggml_time_us() : 0;
+        const enum ggml_op   p_op   = node->op;
+        const enum ggml_type p_type = node->src[0] ? node->src[0]->type : node->type;
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
@@ -3312,6 +3357,27 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+        if (do_prof) {
+            prof_us[p_op][p_type] += (ggml_time_us() - t_p0);
+            prof_cnt[p_op][p_type] += 1;
+        }
+    }
+    if (do_prof) {
+        int64_t tot_us = 0;
+        for (int o = 0; o < GGML_OP_COUNT; ++o)
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) tot_us += prof_us[o][t];
+        fprintf(stderr, "\n[GGML_CPU_PROF] nodes=%d total=%.2f ms\n", cgraph->n_nodes, tot_us / 1000.0);
+        for (int k = 0; k < 20; ++k) {
+            int bo = -1, bt = -1; int64_t bv = 0;
+            for (int o = 0; o < GGML_OP_COUNT; ++o)
+                for (int t = 0; t < GGML_TYPE_COUNT; ++t)
+                    if (prof_us[o][t] > bv) { bv = prof_us[o][t]; bo = o; bt = t; }
+            if (bo < 0 || bv <= 0) break;
+            fprintf(stderr, "  %5.1f%%  %8.2f ms  (%4d calls)  %-18s src0=%s\n",
+                100.0 * bv / (tot_us > 0 ? tot_us : 1), bv / 1000.0, prof_cnt[bo][bt],
+                ggml_op_name((enum ggml_op)bo), ggml_type_name((enum ggml_type)bt));
+            prof_us[bo][bt] = -1;
         }
     }
 

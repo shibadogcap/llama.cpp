@@ -103,6 +103,10 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// Multi-token AVX2 weight-reuse dot product for low-bit LUT quants (IQ2_XXS / IQ2_XS / IQ1_S):
+// unpacks weight LUTs ONCE per row and reuses across n_tok (2..16) Q8_K tokens!
+bool ggml_vec_dot_iq_mt_q8_K(enum ggml_type type, int n, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vys, int n_tok, float * GGML_RESTRICT out);
+
 #ifdef __cplusplus
 }
 #endif

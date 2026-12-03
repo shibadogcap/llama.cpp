@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -251,6 +252,31 @@ void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor *
 }
 
 void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(dst) && ggml_are_same_shape(src0, dst)) {
+        const int64_t nr = ggml_nrows(src0);
+        const int64_t ne0 = src0->ne[0];
+        if (nr == 1 && ne0 >= 256) {
+            const int64_t chunk = (ne0 + params->nth - 1) / params->nth;
+            const int64_t i0 = params->ith * chunk;
+            const int64_t i1 = MIN(ne0, i0 + chunk);
+            if (i0 < i1) {
+                ggml_vec_tanh_f32((int)(i1 - i0), (float *) dst->data + i0, (const float *) src0->data + i0);
+            }
+            return;
+        }
+        const auto [ir0, ir1] = get_thread_range(params, src0);
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i03 = ir / (src0->ne[2] * src0->ne[1]);
+            const int64_t i02 = (ir - i03 * src0->ne[2] * src0->ne[1]) / src0->ne[1];
+            const int64_t i01 = (ir - i03 * src0->ne[2] * src0->ne[1] - i02 * src0->ne[1]);
+            float       * dp = (float *)       ((char *) dst->data        + i03*dst->nb[3]  + i02*dst->nb[2]  + i01*dst->nb[1]);
+            const float * sp = (const float *) ((const char *) src0->data + i03*src0->nb[3] + i02*src0->nb[2] + i01*src0->nb[1]);
+            ggml_vec_tanh_f32((int) ne0, dp, sp);
+        }
+        return;
+    }
     unary_op<op_tanh>(params, dst);
 }
 
@@ -263,6 +289,31 @@ void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor *
 }
 
 void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(dst) && ggml_are_same_shape(src0, dst)) {
+        const int64_t nr = ggml_nrows(src0);
+        const int64_t ne0 = src0->ne[0];
+        if (nr == 1 && ne0 >= 256) {
+            const int64_t chunk = (ne0 + params->nth - 1) / params->nth;
+            const int64_t i0 = params->ith * chunk;
+            const int64_t i1 = MIN(ne0, i0 + chunk);
+            if (i0 < i1) {
+                ggml_vec_sigmoid_f32((int)(i1 - i0), (float *) dst->data + i0, (const float *) src0->data + i0);
+            }
+            return;
+        }
+        const auto [ir0, ir1] = get_thread_range(params, src0);
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i03 = ir / (src0->ne[2] * src0->ne[1]);
+            const int64_t i02 = (ir - i03 * src0->ne[2] * src0->ne[1]) / src0->ne[1];
+            const int64_t i01 = (ir - i03 * src0->ne[2] * src0->ne[1] - i02 * src0->ne[1]);
+            float       * dp = (float *)       ((char *) dst->data        + i03*dst->nb[3]  + i02*dst->nb[2]  + i01*dst->nb[1]);
+            const float * sp = (const float *) ((const char *) src0->data + i03*src0->nb[3] + i02*src0->nb[2] + i01*src0->nb[1]);
+            ggml_vec_sigmoid_f32((int) ne0, dp, sp);
+        }
+        return;
+    }
     unary_op<op_sigmoid>(params, dst);
 }
 
